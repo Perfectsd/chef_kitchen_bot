@@ -41,8 +41,11 @@ class Post:
     votes: int
     tags: list[str] = field(default_factory=list)
     url: str = ""
-    image: str | None = None
+    image: str | None = None      # big picture for the card (image, video frame, or link preview)
     gain: int = 0  # votes gained in the last GAIN_WINDOW
+    content: str = ""             # text of the post
+    media_kind: str = ""          # "image", "video", "link" or ""
+    comments: int = 0             # replies in the post
 
 
 def compute_gain(snapshots: list[tuple[float, int]], votes_now: int,
@@ -95,65 +98,74 @@ def board_items(key: str, posts: list[Post], now: float, size: int) -> list[Post
 
 def _clean(text: str, limit: int = 80) -> str:
     text = " ".join(text.split())
-    for ch in "\\*_~`|>":
-        text = text.replace(ch, "\\" + ch)
-    text = text.replace("[", "(").replace("]", ")")
     if len(text) > limit:
         text = text[: limit - 1] + "…"
     return text or "(ไม่มีชื่อ)"
 
 
-# Discord allows 4096 characters in an embed description; keep a safety margin.
-PAGE_CHAR_LIMIT = 3900
+def _preview(text: str, limit: int = 350) -> str:
+    """Post text for a card: keep line breaks (max 2 in a row), cut long text."""
+    lines = [ln.rstrip() for ln in (text or "").strip().splitlines()]
+    out: list[str] = []
+    blank = 0
+    for ln in lines:
+        blank = blank + 1 if not ln else 0
+        if blank <= 1:
+            out.append(ln)
+    text = "\n".join(out).strip()
+    if len(text) > limit:
+        text = text[: limit - 1].rstrip() + "…"
+    return text
 
 
-def render_lines(key: str, items: list[Post]) -> list[str]:
-    """One text block per post, already numbered (#1 = best)."""
-    lines = []
-    for i, p in enumerate(items, 1):
-        meta = f"{p.votes} โหวต"
-        if key == "hot" and p.gain > 0:
-            meta += f" (+{p.gain} ใน 6 ชม.)"
-        meta += f" · {_clean(p.author, 32)}"
-        if p.tags:
-            meta += " · " + ", ".join(_clean(t, 20) for t in p.tags)
-        lines.append(f"**{i}.** [{_clean(p.title)}]({p.url})\n{meta}")
-    return lines
+RANK_COLORS = {1: 0xF1C40F, 2: 0xBDC3C7, 3: 0xCD7F32}  # gold, silver, bronze
+CARD_COLOR = 0xE8590C
+VIDEO_NOTE = "[วิดีโอ] กดชื่อโพสต์เพื่อดูคลิป"
 
 
-PAGE_MAX_ITEMS = 25  # neat pages: 1–25, 26–50, ...
+def build_card(key: str, rank: int, p: Post) -> dict:
+    """One card (Discord embed) for one post. Plain data so it can be tested and hashed."""
+    head = f"#{rank} · {p.votes} โหวต"
+    if key == "hot" and p.gain > 0:
+        head += f" (+{p.gain} ใน 6 ชม.)"
+    parts = []
+    text = _preview(p.content)
+    if text:
+        parts.append(text)
+    if p.media_kind == "video":
+        parts.append(VIDEO_NOTE)
+    footer = f"โดย {_clean(p.author, 40)}"
+    if p.tags:
+        footer += " · " + ", ".join(_clean(t, 20) for t in p.tags)
+    footer += f" · {p.comments} ความคิดเห็น"
+    return {
+        "author": head,
+        "title": _clean(p.title, 250),
+        "url": p.url,
+        "description": "\n\n".join(parts),
+        "image": p.image,
+        "color": RANK_COLORS.get(rank, CARD_COLOR),
+        "footer": footer,
+    }
 
 
-def render_pages(key: str, items: list[Post], limit: int = PAGE_CHAR_LIMIT,
-                 max_items: int = PAGE_MAX_ITEMS) -> list[tuple[str, str]]:
-    """Split a board into (title, description) pages that each fit one embed.
-
-    Same input -> same output (used to skip edits when nothing changed).
-    """
-    base = BOARD_TITLES[key]
-    if not items:
-        return [(base, EMPTY_TEXT)]
-    chunks: list[tuple[int, int, list[str]]] = []  # (first rank, last rank, blocks)
-    cur: list[str] = []
-    cur_len = 0
-    start = 1
-    for rank, block in enumerate(render_lines(key, items), 1):
-        add = len(block) + (2 if cur else 0)
-        if cur and (cur_len + add > limit or len(cur) >= max_items):
-            chunks.append((start, rank - 1, cur))
-            cur, cur_len, start = [], 0, rank
-            add = len(block)
-        cur.append(block)
-        cur_len += add
-    chunks.append((start, len(items), cur))
-    if len(chunks) == 1:
-        return [(base, "\n\n".join(chunks[0][2]))]
-    return [(f"{base} · อันดับ {a}–{b}", "\n\n".join(blocks)) for a, b, blocks in chunks]
+def build_header(key: str, items: list[Post], update_minutes: int, forum: str) -> dict:
+    """The first message of a board channel (title + how it works)."""
+    desc = EMPTY_TEXT if not items else (
+        f"{len(items)} อันดับ เรียงจากดีสุดลงไป · กดชื่อโพสต์เพื่อเปิดโพสต์จริง")
+    return {
+        "title": BOARD_TITLES[key],
+        "description": desc,
+        "color": CARD_COLOR,
+        "footer": f"เช็กทุก {update_minutes} นาที · โหวตในห้อง {forum} · อัปเดตล่าสุด",
+    }
 
 
-def render_board(key: str, items: list[Post]) -> str:
-    """All pages joined (handy for tests and logs)."""
-    return "\n\n".join(desc for _, desc in render_pages(key, items))
+def build_board(key: str, items: list[Post], update_minutes: int = 10,
+                forum: str = "posts") -> list[dict]:
+    """Messages for one board channel, top to bottom: header, then one card per post."""
+    return [build_header(key, items, update_minutes, forum)] + [
+        build_card(key, rank, p) for rank, p in enumerate(items, 1)]
 
 
 def hall_of_fame_due(posts: list[Post], already: set[int], threshold: int) -> list[Post]:

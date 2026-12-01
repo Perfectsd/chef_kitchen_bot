@@ -1,9 +1,9 @@
 """Chef's Kitchen fake-reddit bot.
 
-Reads votes (one reaction emoji) on every post in the forum, then keeps ONE
-message per ranking channel (hot, top-today, ... top-all-time) and edits it in
-place. Because it edits instead of re-posting, there are never duplicates.
-It also posts each post once to hall-of-fame when it reaches enough votes.
+Reads votes (reactions) on every post in the forum. Each ranking channel
+(hot, top-today, ... top-all-time) holds a header message plus one card per
+post (#1 at the top). The bot edits those same messages in place and only the
+ones that changed, so there are never duplicates.
 """
 from __future__ import annotations
 
@@ -19,8 +19,8 @@ import time
 import discord
 from discord.ext import tasks
 
-from ranking import (Post, board_items, compute_gain, hall_of_fame_due,
-                     render_pages)
+from ranking import (Post, board_items, build_board, compute_gain,
+                     hall_of_fame_due)
 
 BASE = os.path.dirname(os.path.abspath(__file__))
 
@@ -72,6 +72,40 @@ def emoji_matches(emoji) -> bool:
                       str(getattr(emoji, "id", "")), _norm(str(emoji)))
 
 
+def find_media(msg: discord.Message) -> tuple[str | None, str]:
+    """Big picture for a post's card: first image, a frame of the first video,
+    or the preview picture of a link (YouTube, TikTok ...)."""
+    for a in msg.attachments:
+        ctype = (a.content_type or "").lower()
+        if ctype.startswith("image/"):
+            return a.url, "image"
+        if ctype.startswith("video/"):
+            # Discord's media proxy returns a still frame of a video with format=jpeg.
+            sep = "&" if "?" in a.proxy_url else "?"
+            return f"{a.proxy_url}{sep}format=jpeg", "video"
+    for e in msg.embeds:
+        for part in (e.image, e.thumbnail):
+            url = getattr(part, "url", None)
+            if url:
+                return url, ("video" if e.type in ("video", "gifv") else "link")
+    return None, ""
+
+
+def page_to_embed(page: dict, stamp: bool = False) -> discord.Embed:
+    embed = discord.Embed(title=page.get("title") or None, url=page.get("url") or None,
+                          description=page.get("description") or None,
+                          color=page.get("color"))
+    if page.get("author"):
+        embed.set_author(name=page["author"])
+    if page.get("image"):
+        embed.set_image(url=page["image"])
+    if page.get("footer"):
+        embed.set_footer(text=page["footer"])
+    if stamp:
+        embed.timestamp = discord.utils.utcnow()
+    return embed
+
+
 class Store:
     def __init__(self, path: str):
         self.db = sqlite3.connect(path)
@@ -89,6 +123,12 @@ class Store:
                 thread_id INTEGER PRIMARY KEY, message_id INTEGER);
             CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT);
         """)
+        # Columns added later (older saved data won't have them yet).
+        for col, kind in (("content", "TEXT"), ("media_kind", "TEXT"), ("comments", "INTEGER")):
+            try:
+                self.db.execute(f"ALTER TABLE posts ADD COLUMN {col} {kind}")
+            except sqlite3.OperationalError:
+                pass
         self.db.commit()
 
     def get_meta(self, key: str, default: str = "") -> str:
@@ -101,13 +141,16 @@ class Store:
 
     def upsert_post(self, forum_id: int, p: Post, now: float) -> None:
         self.db.execute("""
-            INSERT INTO posts (thread_id, forum_id, title, author, created_ts, votes, tags, url, image, deleted)
-            VALUES (?,?,?,?,?,?,?,?,?,0)
+            INSERT INTO posts (thread_id, forum_id, title, author, created_ts, votes, tags, url,
+                               image, deleted, content, media_kind, comments)
+            VALUES (?,?,?,?,?,?,?,?,?,0,?,?,?)
             ON CONFLICT(thread_id) DO UPDATE SET title=excluded.title, author=excluded.author,
                 votes=excluded.votes, tags=excluded.tags, url=excluded.url,
-                image=excluded.image, deleted=0
+                image=excluded.image, deleted=0, content=excluded.content,
+                media_kind=excluded.media_kind, comments=excluded.comments
         """, (p.thread_id, forum_id, p.title, p.author, p.created_ts, p.votes,
-              json.dumps(p.tags, ensure_ascii=False), p.url, p.image))
+              json.dumps(p.tags, ensure_ascii=False), p.url, p.image,
+              p.content, p.media_kind, p.comments))
         self.db.execute("INSERT INTO snapshots VALUES (?,?,?)", (p.thread_id, now, p.votes))
 
     def mark_deleted(self, thread_id: int) -> None:
@@ -116,13 +159,16 @@ class Store:
 
     def load_posts(self, forum_id: int, now: float) -> list[Post]:
         rows = self.db.execute("""
-            SELECT thread_id, title, author, created_ts, votes, tags, url, image
+            SELECT thread_id, title, author, created_ts, votes, tags, url, image,
+                   content, media_kind, comments
             FROM posts WHERE forum_id=? AND deleted=0""", (forum_id,)).fetchall()
         posts = []
-        for tid, title, author, created, votes, tags, url, image in rows:
+        for (tid, title, author, created, votes, tags, url, image,
+             content, media_kind, comments) in rows:
             snaps = self.db.execute(
                 "SELECT ts, votes FROM snapshots WHERE thread_id=?", (tid,)).fetchall()
-            p = Post(tid, title, author, created, votes, json.loads(tags or "[]"), url, image)
+            p = Post(tid, title, author, created, votes, json.loads(tags or "[]"), url, image,
+                     content=content or "", media_kind=media_kind or "", comments=comments or 0)
             p.gain = compute_gain(snaps, votes, created, now)
             posts.append(p)
         return posts
@@ -131,14 +177,23 @@ class Store:
         self.db.execute("DELETE FROM snapshots WHERE ts < ?", (now - SNAPSHOT_KEEP,))
         self.db.commit()
 
-    def board(self, channel_id: int) -> tuple[list[int], str] | None:
+    def board(self, channel_id: int) -> tuple[list[int], list[str]]:
+        """Message ids in the channel (top to bottom) and a hash of what each one shows."""
         row = self.db.execute(
             "SELECT message_ids, hash FROM board_pages WHERE channel_id=?", (channel_id,)).fetchone()
-        return (json.loads(row[0]), row[1]) if row else None
+        if not row:
+            return [], []
+        try:
+            hashes = json.loads(row[1])
+        except (TypeError, ValueError):
+            hashes = []
+        if not isinstance(hashes, list):
+            hashes = []  # saved by an older version: re-draw everything once
+        return json.loads(row[0]), hashes
 
-    def save_board(self, channel_id: int, message_ids: list[int], digest: str) -> None:
+    def save_board(self, channel_id: int, message_ids: list[int], hashes: list[str]) -> None:
         self.db.execute("INSERT OR REPLACE INTO board_pages VALUES (?,?,?)",
-                        (channel_id, json.dumps(message_ids), digest))
+                        (channel_id, json.dumps(message_ids), json.dumps(hashes)))
         self.db.commit()
 
     def hof_ids(self) -> set[int]:
@@ -150,9 +205,13 @@ class Store:
 
 
 class RankBot(discord.Client):
-    def __init__(self, once: bool = False) -> None:
+    def __init__(self, once: bool = False, read_content: bool = True) -> None:
+        intents = discord.Intents.default()
+        # Needed to see a post's text, pictures and videos (turn on "Message
+        # Content Intent" in the Discord Developer Portal).
+        intents.message_content = read_content
         # Silent bot: always shows offline, never pings anyone.
-        super().__init__(intents=discord.Intents.default(),
+        super().__init__(intents=intents,
                          status=discord.Status.invisible,
                          allowed_mentions=discord.AllowedMentions.none())
         self.once = once
@@ -216,15 +275,13 @@ class RankBot(discord.Client):
             log.warning("อ่านโพสต์ %s ไม่ได้: %s", thread.id, e)
             return None
         votes = await self.count_votes(msg)
-        image = None
-        for a in msg.attachments:
-            if (a.content_type or "").startswith("image/"):
-                image = a.url
-                break
+        image, kind = find_media(msg)
         return Post(
             thread_id=thread.id, title=thread.name, author=msg.author.display_name,
             created_ts=(thread.created_at or msg.created_at).timestamp(), votes=votes,
-            tags=[t.name for t in thread.applied_tags], url=thread.jump_url, image=image)
+            tags=[t.name for t in thread.applied_tags], url=thread.jump_url, image=image,
+            content=msg.content or "", media_kind=kind,
+            comments=max((thread.message_count or 0), 0))
 
     async def count_votes(self, msg: discord.Message) -> int:
         """Votes on a post.
@@ -276,44 +333,50 @@ class RankBot(discord.Client):
         return ok
 
     async def publish(self, ch: discord.TextChannel, key: str, items: list[Post]) -> None:
+        """Header + one card per post. Only messages that changed are edited."""
         if not self.can_post(ch):
             return
-        pages = render_pages(key, items)
-        digest = hashlib.sha1(json.dumps(pages, ensure_ascii=False).encode("utf-8")).hexdigest()
-        row = self.store.board(ch.id)
-        if row and row[1] == digest:
-            return  # nothing changed, no edit needed
+        pages = build_board(key, items, CFG["update_minutes"], CFG["forum_channel"])
+        hashes = [hashlib.sha1(json.dumps(pg, ensure_ascii=False, sort_keys=True)
+                               .encode("utf-8")).hexdigest() for pg in pages]
+        old_ids, old_hashes = self.store.board(ch.id)
+        if old_ids and old_hashes == hashes:
+            return  # nothing changed
+        try:
+            ids = await self._write_pages(ch, pages, hashes, old_ids, old_hashes)
+        except discord.NotFound:
+            # One of our messages was deleted: re-use what is left in the channel.
+            own = [m.id async for m in ch.history(limit=None, oldest_first=True)
+                   if m.author.id == self.user.id]
+            ids = await self._write_pages(ch, pages, hashes, own, [])
+        self.store.save_board(ch.id, ids, hashes)
 
-        # Our messages in this channel, top to bottom (#1-25 first, then #26-50 ...).
-        msgs: list[discord.Message] = []
-        if row:
-            try:
-                msgs = [await ch.fetch_message(mid) for mid in row[0]]
-            except (discord.NotFound, discord.Forbidden):
-                msgs = []
-        if not msgs:
-            # Saved data lost or a message was deleted: re-use what is in the channel.
-            msgs = [m async for m in ch.history(limit=100, oldest_first=True)
-                    if m.author.id == self.user.id]
-
+    async def _write_pages(self, ch: discord.TextChannel, pages: list[dict], hashes: list[str],
+                           old_ids: list[int], old_hashes: list[str]) -> list[int]:
+        if not old_ids:
+            # Saved data lost: re-use our old messages in this channel (no duplicates).
+            old_ids = [m.id async for m in ch.history(limit=None, oldest_first=True)
+                       if m.author.id == self.user.id]
+            old_hashes = []
         ids: list[int] = []
-        for i, (title, desc) in enumerate(pages):
-            embed = discord.Embed(title=title, description=desc, color=0xE8590C)
-            if i == len(pages) - 1:
-                embed.timestamp = discord.utils.utcnow()
-                embed.set_footer(text=f"เช็กทุก {CFG['update_minutes']} นาที · "
-                                      f"โหวตในห้อง {CFG['forum_channel']} · อัปเดตล่าสุด")
-            if i < len(msgs):
-                await msgs[i].edit(content=None, embed=embed)
-                ids.append(msgs[i].id)
+        for i, (page, digest) in enumerate(zip(pages, hashes)):
+            unchanged = i < len(old_ids) and i < len(old_hashes) and old_hashes[i] == digest
+            # The header (i == 0) also shows "last updated", so refresh it on any change.
+            if unchanged and i != 0:
+                ids.append(old_ids[i])
+                continue
+            embed = page_to_embed(page, stamp=(i == 0))
+            if i < len(old_ids):
+                await ch.get_partial_message(old_ids[i]).edit(content=None, embed=embed)
+                ids.append(old_ids[i])
             else:
                 ids.append((await ch.send(embed=embed, silent=True)).id)
-        for extra in msgs[len(pages):]:
+        for extra in old_ids[len(pages):]:
             try:
-                await extra.delete()
+                await ch.get_partial_message(extra).delete()
             except discord.HTTPException:
                 pass
-        self.store.save_board(ch.id, ids, digest)
+        return ids
 
     async def rebuild_hof(self, ch: discord.TextChannel) -> None:
         """Saved data was lost: read hall-of-fame itself so no post is sent twice."""
@@ -389,7 +452,13 @@ def main() -> None:
         print("ยังไม่ได้ใส่ token: เปิดไฟล์ .env แล้ววาง token หลัง DISCORD_TOKEN=")
         sys.exit(1)
     # --once: log in, update everything one time, then exit (used by GitHub Actions).
-    RankBot(once="--once" in sys.argv).run(token, log_handler=None)
+    once = "--once" in sys.argv
+    try:
+        RankBot(once=once).run(token, log_handler=None)
+    except discord.PrivilegedIntentsRequired:
+        log.warning("ยังไม่ได้เปิด Message Content Intent: การ์ดจะไม่มีรูป/ข้อความ "
+                    "(เปิดได้ที่ Developer Portal > Bot > Message Content Intent)")
+        RankBot(once=once, read_content=False).run(token, log_handler=None)
 
 
 if __name__ == "__main__":

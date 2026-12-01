@@ -1,4 +1,5 @@
-"""Checks the bot keeps one set of messages per channel (edits, never duplicates)."""
+"""Checks the bot keeps one set of messages per channel: header + one card per
+post, edits only what changed, never duplicates."""
 import asyncio
 import time
 import types
@@ -11,17 +12,27 @@ BOT_ID = 99
 
 
 class FakeMsg:
+    def __init__(self, ch, mid, embed):
+        self.ch, self.id, self.embed = ch, mid, embed
+        self.author = types.SimpleNamespace(id=BOT_ID)
+
+
+class FakePartial:
     def __init__(self, ch, mid):
         self.ch, self.id = ch, mid
-        self.author = types.SimpleNamespace(id=BOT_ID)
-        self.embed = None
+
+    def _find(self):
+        for m in self.ch.messages:
+            if m.id == self.id:
+                return m
+        raise bot.discord.NotFound(types.SimpleNamespace(status=404, reason="x"), "gone")
 
     async def edit(self, content=None, embed=None):
+        self._find().embed = embed
         self.ch.edits += 1
-        self.embed = embed
 
     async def delete(self):
-        self.ch.messages.remove(self)
+        self.ch.messages.remove(self._find())
         self.ch.deletes += 1
 
 
@@ -35,18 +46,14 @@ class FakeChannel:
 
     async def send(self, embed=None, silent=False):
         assert silent, "bot messages must be silent"
-        m = FakeMsg(self, self.next_id)
+        m = FakeMsg(self, self.next_id, embed)
         self.next_id += 1
-        m.embed = embed
         self.messages.append(m)
         self.sends += 1
         return m
 
-    async def fetch_message(self, mid):
-        for m in self.messages:
-            if m.id == mid:
-                return m
-        raise bot.discord.NotFound(types.SimpleNamespace(status=404, reason="x"), "gone")
+    def get_partial_message(self, mid):
+        return FakePartial(self, mid)
 
     def history(self, limit=None, oldest_first=False):
         async def gen():
@@ -65,9 +72,14 @@ def make_bot():
 
 def posts(n, votes_offset=0):
     now = time.time()
-    return [Post(i, "t" * 80, "u" * 30, now - 3600, 1000 - i + votes_offset,
-                 ["Discussion"], f"https://discord.com/channels/123456789012345678/{i:018d}")
-            for i in range(n)]
+    out = []
+    for i in range(n):
+        p = Post(i, f"post {i}", "u", now - 3600, 1000 - i + votes_offset, ["Meme"],
+                 f"https://discord.com/channels/1/{i}")
+        p.image = f"https://cdn/{i}.png"
+        p.content = f"text {i}"
+        out.append(p)
+    return out
 
 
 class PublishTests(unittest.TestCase):
@@ -77,42 +89,78 @@ class PublishTests(unittest.TestCase):
     def run_pub(self, b, ch, items):
         asyncio.run(b.publish(ch, "all", items))
 
-    def test_first_run_sends_pages_in_order(self):
-        b, ch = make_bot(), FakeChannel()
-        self.run_pub(b, ch, posts(100))
-        self.assertGreater(ch.sends, 1)
-        self.assertIn("อันดับ 1–", ch.messages[0].embed.title)
-        self.assertTrue(ch.messages[-1].embed.title.endswith("–100"))
+    def titles(self, ch):
+        return [m.embed.title for m in ch.messages]
 
-    def test_second_run_edits_never_duplicates(self):
+    def test_first_run_header_then_cards_in_order(self):
         b, ch = make_bot(), FakeChannel()
-        self.run_pub(b, ch, posts(100))
-        first = ch.sends
-        self.run_pub(b, ch, posts(100, votes_offset=5))  # votes changed
-        self.assertEqual(ch.sends, first)
-        self.assertEqual(len(ch.messages), first)
-        self.assertGreater(ch.edits, 0)
+        self.run_pub(b, ch, posts(5))
+        self.assertEqual(ch.sends, 6)
+        self.assertEqual(self.titles(ch)[1:], [f"post {i}" for i in range(5)])
+        self.assertEqual(ch.messages[1].embed.image.url, "https://cdn/0.png")
 
     def test_nothing_changed_no_edit(self):
         b, ch = make_bot(), FakeChannel()
-        items = posts(30)
+        items = posts(5)
         self.run_pub(b, ch, items)
         self.run_pub(b, ch, items)
         self.assertEqual(ch.edits, 0)
 
-    def test_fewer_posts_deletes_extra_pages(self):
+    def test_one_vote_change_edits_only_that_card_and_header(self):
         b, ch = make_bot(), FakeChannel()
-        self.run_pub(b, ch, posts(100))
+        items = posts(5)
+        self.run_pub(b, ch, items)
+        items[3].votes += 1  # still rank 4, only its card text changes
+        self.run_pub(b, ch, items)
+        self.assertEqual(ch.edits, 2)
+        self.assertEqual(ch.sends, 6)
+
+    def test_reorder_swaps_cards_without_new_messages(self):
+        b, ch = make_bot(), FakeChannel()
+        items = posts(5)
+        self.run_pub(b, ch, items)
+        swapped = [items[1], items[0]] + items[2:]
+        self.run_pub(b, ch, swapped)
+        self.assertEqual(ch.sends, 6)
+        self.assertEqual(self.titles(ch)[1:3], ["post 1", "post 0"])
+
+    def test_more_posts_adds_cards_at_bottom(self):
+        b, ch = make_bot(), FakeChannel()
         self.run_pub(b, ch, posts(3))
-        self.assertEqual(len(ch.messages), 1)
+        self.run_pub(b, ch, posts(5))
+        self.assertEqual(len(ch.messages), 6)
+        self.assertEqual(self.titles(ch)[-1], "post 4")
+
+    def test_fewer_posts_deletes_extra_cards(self):
+        b, ch = make_bot(), FakeChannel()
+        self.run_pub(b, ch, posts(5))
+        self.run_pub(b, ch, posts(2))
+        self.assertEqual(len(ch.messages), 3)
 
     def test_lost_saved_data_reuses_old_messages(self):
         b, ch = make_bot(), FakeChannel()
-        self.run_pub(b, ch, posts(100))
-        count = len(ch.messages)
+        self.run_pub(b, ch, posts(5))
         b2 = make_bot()  # fresh database, same channel
-        self.run_pub(b2, ch, posts(100, votes_offset=1))
-        self.assertEqual(len(ch.messages), count)
+        self.run_pub(b2, ch, posts(5, votes_offset=1))
+        self.assertEqual(len(ch.messages), 6)
+        self.assertEqual(ch.sends, 6)
+
+    def test_deleted_card_is_recovered(self):
+        b, ch = make_bot(), FakeChannel()
+        self.run_pub(b, ch, posts(5))
+        ch.messages.pop(2)  # someone deleted a card
+        self.run_pub(b, ch, posts(5, votes_offset=1))
+        self.assertEqual(len(ch.messages), 6)
+        self.assertEqual(self.titles(ch)[1:], [f"post {i}" for i in range(5)])
+
+    def test_old_format_board_is_redrawn(self):
+        b, ch = make_bot(), FakeChannel()
+        asyncio.run(ch.send(embed=bot.discord.Embed(title="old page"), silent=True))
+        b.store.save_board(ch.id, [ch.messages[0].id], [])
+        b.store.db.execute("UPDATE board_pages SET hash='abc123'")  # old single-hash format
+        self.run_pub(b, ch, posts(3))
+        self.assertEqual(len(ch.messages), 4)
+        self.assertNotEqual(ch.messages[0].embed.title, "old page")
 
 
 if __name__ == "__main__":

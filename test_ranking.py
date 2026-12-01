@@ -1,8 +1,7 @@
-import re
 import unittest
 
 from ranking import (Post, board_items, compute_gain, hall_of_fame_due, hot_list,
-                     render_board, render_pages, top_for_period)
+                     build_board, build_card, top_for_period)
 
 H = 3600
 D = 86400
@@ -66,40 +65,63 @@ class HotTests(unittest.TestCase):
         self.assertEqual(len(ids), len(set(ids)))
 
 
-class RenderTests(unittest.TestCase):
-    def test_same_input_same_text(self):
+class CardTests(unittest.TestCase):
+    def test_header_then_one_card_per_post_in_rank_order(self):
+        posts = [post(1, 9, H, title="best"), post(2, 5, H, title="second")]
+        pages = build_board("day", posts)
+        self.assertEqual(len(pages), 3)
+        self.assertEqual(pages[0]["title"], "Top วันนี้ (24 ชม.)")
+        self.assertEqual(pages[1]["title"], "best")
+        self.assertTrue(pages[1]["author"].startswith("#1 · 9 โหวต"))
+        self.assertTrue(pages[2]["author"].startswith("#2 · 5 โหวต"))
+        self.assertEqual(pages[1]["url"], "https://x/1")
+
+    def test_same_input_same_output(self):
         posts = [post(1, 5, H)]
-        self.assertEqual(render_board("day", posts), render_board("day", posts))
+        self.assertEqual(build_board("day", posts), build_board("day", posts))
 
-    def test_link_brackets_are_safe(self):
-        text = render_board("day", [post(1, 5, H, title="a [b] *c*")])
-        self.assertIn("[a (b) \\*c\\*](https://x/1)", text)
-
-    def test_empty_board(self):
-        self.assertIn("posts", render_board("week", []))
-
-    def test_short_board_is_one_page(self):
-        pages = render_pages("day", [post(i, 5, H) for i in range(25)])
+    def test_empty_board_is_header_only(self):
+        pages = build_board("week", [])
         self.assertEqual(len(pages), 1)
-        self.assertEqual(pages[0][0], "Top วันนี้ (24 ชม.)")
+        self.assertIn("posts", pages[0]["description"])
 
-    def test_top_100_splits_into_pages_that_fit(self):
-        url = "https://discord.com/channels/123456789012345678/123456789012345678"
-        posts = [post(i, 1000 - i, H, title="x" * 300) for i in range(100)]
-        for p in posts:
-            p.url = url
-            p.author = "y" * 40
-            p.tags = ["Discussion", "Deadlock", "Question"]
-        pages = render_pages("all", posts)
-        self.assertGreater(len(pages), 1)
-        for title, desc in pages:
-            self.assertLessEqual(len(desc), 4096)
-            self.assertLessEqual(len(title), 256)
-        # Every rank 1..100 shows exactly once, in order.
-        ranks = re.findall(r"\*\*(\d+)\.\*\*", "\n".join(d for _, d in pages))
-        self.assertEqual([int(r) for r in ranks], list(range(1, 101)))
-        self.assertTrue(pages[0][0].endswith("อันดับ 1–" + re.findall(r"\d+", pages[0][0])[-1]))
-        self.assertTrue(pages[-1][0].endswith("–100"))
+    def test_card_has_big_picture_text_and_footer(self):
+        p = post(1, 7, H, title="cat")
+        p.image = "https://cdn/x.png"
+        p.media_kind = "image"
+        p.content = "line one\n\n\n\nline two"
+        p.comments = 3
+        c = build_card("week", 1, p)
+        self.assertEqual(c["image"], "https://cdn/x.png")
+        self.assertEqual(c["description"], "line one\n\nline two")
+        self.assertIn("3 ความคิดเห็น", c["footer"])
+        self.assertIn("Meme", c["footer"])
+
+    def test_video_card_says_click_to_watch(self):
+        p = post(1, 2, H)
+        p.media_kind = "video"
+        p.image = "https://media/x.mp4?format=jpeg"
+        self.assertIn("วิดีโอ", build_card("day", 1, p)["description"])
+
+    def test_hot_card_shows_gain(self):
+        self.assertIn("+4 ใน 6 ชม.", build_card("hot", 1, post(1, 6, H, gain=4))["author"])
+
+    def test_long_text_is_cut_and_fits_discord(self):
+        p = post(1, 5, H, title="t" * 400)
+        p.content = "x" * 5000
+        p.author = "a" * 200
+        p.tags = ["Discussion", "Deadlock", "Question", "Fanart", "Meme"]
+        c = build_card("all", 1, p)
+        self.assertLessEqual(len(c["title"]), 256)
+        self.assertLessEqual(len(c["description"]), 4096)
+        self.assertLessEqual(len(c["footer"]), 2048)
+        self.assertLessEqual(len(c["author"]), 256)
+        total = sum(len(c[k]) for k in ("title", "description", "footer", "author"))
+        self.assertLess(total, 6000)
+
+    def test_top_three_colors(self):
+        cards = build_board("all", [post(i, 10 - i, H) for i in range(5)])[1:]
+        self.assertEqual(len({c["color"] for c in cards[:3]}), 3)
 
 
 class HallOfFameTests(unittest.TestCase):
