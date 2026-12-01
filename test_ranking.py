@@ -66,15 +66,18 @@ class HotTests(unittest.TestCase):
 
 
 class CardTests(unittest.TestCase):
-    def test_header_then_one_card_per_post_in_rank_order(self):
+    def test_best_post_at_the_bottom_then_header(self):
         posts = [post(1, 9, H, title="best"), post(2, 5, H, title="second")]
         pages = build_board("day", posts)
         self.assertEqual(len(pages), 3)
-        self.assertEqual(pages[0]["title"], "Top วันนี้ (24 ชม.)")
+        # top to bottom: #2, #1, info header
+        self.assertEqual(pages[0]["title"], "second")
         self.assertEqual(pages[1]["title"], "best")
-        self.assertTrue(pages[1]["author"].startswith("#1 · 9 โหวต"))
-        self.assertTrue(pages[2]["author"].startswith("#2 · 5 โหวต"))
+        self.assertEqual(pages[2]["title"], "Top วันนี้ (24 ชม.)")
+        self.assertTrue(pages[1]["author"].startswith("#1 · 9 reactions"))
+        self.assertTrue(pages[0]["author"].startswith("#2 · 5 reactions"))
         self.assertEqual(pages[1]["url"], "https://x/1")
+        self.assertEqual(pages[1]["author_url"], "https://x/1")
 
     def test_same_input_same_output(self):
         posts = [post(1, 5, H)]
@@ -94,8 +97,8 @@ class CardTests(unittest.TestCase):
         c = build_card("week", 1, p)
         self.assertEqual(c["image"], "https://cdn/x.png")
         self.assertEqual(c["description"], "line one\n\nline two")
-        self.assertIn("3 ความคิดเห็น", c["footer"])
-        self.assertIn("Meme", c["footer"])
+        self.assertEqual(c["author"], "#1 · 7 reactions · 3 comments · Meme")
+        self.assertEqual(c["footer"], "โดย user")
 
     def test_video_card_says_click_to_watch(self):
         p = post(1, 2, H)
@@ -120,7 +123,7 @@ class CardTests(unittest.TestCase):
         self.assertLess(total, 6000)
 
     def test_all_cards_same_color(self):
-        cards = build_board("all", [post(i, 10 - i, H) for i in range(5)])[1:]
+        cards = build_board("all", [post(i, 10 - i, H) for i in range(5)])[:-1]
         self.assertEqual(len({c["color"] for c in cards}), 1)
 
 

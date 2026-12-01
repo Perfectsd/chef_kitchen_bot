@@ -124,50 +124,56 @@ VIDEO_NOTE = "[วิดีโอ] กดชื่อโพสต์เพื่
 
 
 def build_card(key: str, rank: int, p: Post) -> dict:
-    """One card (Discord embed) for one post. Plain data so it can be tested and hashed."""
-    head = f"#{rank} · {p.votes} โหวต"
+    """One card (Discord embed) for one post. Plain data so it can be tested and hashed.
+
+    Top line (clickable): "#1 · 11 reactions · 2 comments · Meme, Fanart"
+    """
+    head = f"#{rank} · {p.votes} reactions"
     if key == "hot" and p.gain > 0:
         head += f" (+{p.gain} ใน 6 ชม.)"
+    head += f" · {p.comments} comments"
+    if p.tags:
+        head += " · " + ", ".join(_clean(t, 20) for t in p.tags)
     parts = []
     text = _preview(p.content)
     if text:
         parts.append(text)
-    if p.media_kind == "video" and not p.play_url:
+    if p.media_kind == "video":
         parts.append(VIDEO_NOTE)
-    footer = f"โดย {_clean(p.author, 40)}"
-    if p.tags:
-        footer += " · " + ", ".join(_clean(t, 20) for t in p.tags)
-    footer += f" · {p.comments} ความคิดเห็น"
     return {
-        "author": head,
+        "author": _clean(head, 250),
+        "author_url": p.url,
         "title": _clean(p.title, 250),
         "url": p.url,
         "description": "\n\n".join(parts),
         "image": p.image,
         "color": CARD_COLOR,
-        "footer": footer,
-        # A playable link in the message text: Discord shows its own player under the card.
-        "content": p.play_url or "",
+        "footer": f"โดย {_clean(p.author, 60)}",
     }
 
 
 def build_header(key: str, items: list[Post], update_minutes: int, forum: str) -> dict:
-    """The first message of a board channel (title + how it works)."""
+    """The board's info message (sits at the very bottom, under #1)."""
     desc = EMPTY_TEXT if not items else (
-        f"{len(items)} อันดับ เรียงจากดีสุดลงไป · กดชื่อโพสต์เพื่อเปิดโพสต์จริง")
+        f"{len(items)} อันดับ · #1 อยู่ล่างสุด เลื่อนขึ้นเพื่อดูอันดับถัดไป · "
+        f"กดชื่อโพสต์เพื่อเปิดโพสต์จริง")
     return {
         "title": BOARD_TITLES[key],
         "description": desc,
         "color": CARD_COLOR,
-        "footer": f"เช็กทุก {update_minutes} นาที · โหวตในห้อง {forum} · อัปเดตล่าสุด",
+        "footer": f"เช็กทุก {update_minutes} นาที · รีแอคในห้อง {forum} · อัปเดตล่าสุด",
     }
 
 
 def build_board(key: str, items: list[Post], update_minutes: int = 10,
                 forum: str = "posts") -> list[dict]:
-    """Messages for one board channel, top to bottom: header, then one card per post."""
-    return [build_header(key, items, update_minutes, forum)] + [
-        build_card(key, rank, p) for rank, p in enumerate(items, 1)]
+    """Messages for one board channel in the order they appear, TOP to BOTTOM.
+
+    Discord opens a channel at the bottom, so the best post sits at the bottom:
+    #N ... #3, #2, #1, then the info header. Scrolling up shows lower ranks.
+    """
+    cards = [build_card(key, rank, p) for rank, p in enumerate(items, 1)]
+    return list(reversed(cards)) + [build_header(key, items, update_minutes, forum)]
 
 
 def hall_of_fame_due(posts: list[Post], already: set[int], threshold: int) -> list[Post]:

@@ -73,42 +73,46 @@ def emoji_matches(emoji) -> bool:
                       str(getattr(emoji, "id", "")), _norm(str(emoji)))
 
 
-PLAYABLE_SITES = ("tenor.com", "giphy.com", "youtube.com", "youtu.be", "tiktok.com",
-                  "twitter.com", "x.com", "streamable.com", "twitch.tv")
-# Not here on purpose: medal.tv links don't preview in Discord, so they'd only add
-# a bare link above the card.
-URL_RE = re.compile(r"https?://\S+")
+def _frame(url: str, fmt: str) -> str:
+    """Discord's media proxy turns a video (or animated GIF) into its first frame
+    when asked for ?format=jpeg / png."""
+    sep = "&" if "?" in url else "?"
+    return f"{url}{sep}format={fmt}"
 
 
 def find_media(msg: discord.Message) -> tuple[str | None, str, str]:
-    """What a post's card shows.
+    """Picture for a post's card. Returns (picture, kind, play_url).
 
-    Returns (picture, kind, play_url):
-    - picture: big image on the card (image, GIF, or a link's preview)
-    - kind: "image", "video", "link" or ""
-    - play_url: link Discord can play under the card (video file, Tenor GIF,
-      YouTube ...). When there is one, the card skips the still picture.
+    - image: the image itself
+    - GIF upload: its first frame
+    - video upload: its first frame
+    - Tenor / Giphy / YouTube / other links: the preview picture Discord made
+    play_url is always "" now (bare links above cards looked bad).
     """
     for a in msg.attachments:
         ctype = (a.content_type or "").lower()
+        if ctype == "image/gif":
+            return _frame(a.proxy_url, "png"), "gif", ""
         if ctype.startswith("image/"):
             return a.url, "image", ""
         if ctype.startswith("video/"):
-            return None, "video", a.url
+            return _frame(a.proxy_url, "jpeg"), "video", ""
     for e in msg.embeds:
-        if e.type in ("video", "gifv") and e.url:
-            return None, "video", e.url
+        thumb = getattr(e.thumbnail, "url", None)
+        image = getattr(e.image, "url", None)
+        if e.type == "gifv":
+            # Tenor/Giphy: the thumbnail is a still of the GIF.
+            pic = thumb or image
+            if pic:
+                return pic, "gif", ""
+        if e.type == "video":
+            pic = thumb or image
+            if pic:
+                return pic, "video", ""
     for e in msg.embeds:
-        for part in (e.image, e.thumbnail):
-            url = getattr(part, "url", None)
-            if url:
-                return url, "link", ""
-    # Discord may not have made the link preview yet: look at the text itself.
-    for url in URL_RE.findall(msg.content or ""):
-        url = url.rstrip(").,>")
-        host = url.split("/")[2].lower() if url.count("/") >= 2 else ""
-        if any(host == site or host.endswith("." + site) for site in PLAYABLE_SITES):
-            return None, "video", url
+        pic = getattr(e.image, "url", None) or getattr(e.thumbnail, "url", None)
+        if pic:
+            return pic, "link", ""
     return None, "", ""
 
 
@@ -117,7 +121,8 @@ def page_to_embed(page: dict, stamp: bool = False) -> discord.Embed:
                           description=page.get("description") or None,
                           color=page.get("color"))
     if page.get("author"):
-        embed.set_author(name=page["author"])
+        # The "#1 · 11 reactions" line is a link to the post too.
+        embed.set_author(name=page["author"], url=page.get("author_url") or None)
     if page.get("image"):
         embed.set_image(url=page["image"])
     if page.get("footer"):
@@ -383,13 +388,14 @@ class RankBot(discord.Client):
                        if m.author.id == self.user.id]
             old_hashes = []
         ids: list[int] = []
+        last = len(pages) - 1
         for i, (page, digest) in enumerate(zip(pages, hashes)):
             unchanged = i < len(old_ids) and i < len(old_hashes) and old_hashes[i] == digest
-            # The header (i == 0) also shows "last updated", so refresh it on any change.
-            if unchanged and i != 0:
+            # The info header (last message) shows "last updated": refresh it on any change.
+            if unchanged and i != last:
                 ids.append(old_ids[i])
                 continue
-            embed = page_to_embed(page, stamp=(i == 0))
+            embed = page_to_embed(page, stamp=(i == last))
             if i < len(old_ids):
                 await ch.get_partial_message(old_ids[i]).edit(
                     content=page.get("content") or None, embed=embed)

@@ -95,12 +95,15 @@ class PublishTests(unittest.TestCase):
     def titles(self, ch):
         return [m.embed.title for m in ch.messages]
 
-    def test_first_run_header_then_cards_in_order(self):
+    def test_first_run_best_at_bottom_then_header(self):
         b, ch = make_bot(), FakeChannel()
         self.run_pub(b, ch, posts(5))
         self.assertEqual(ch.sends, 6)
-        self.assertEqual(self.titles(ch)[1:], [f"post {i}" for i in range(5)])
-        self.assertEqual(ch.messages[1].embed.image.url, "https://cdn/0.png")
+        self.assertEqual(self.titles(ch)[:-1], [f"post {i}" for i in reversed(range(5))])
+        self.assertEqual(ch.messages[-2].embed.image.url, "https://cdn/0.png")
+        self.assertTrue(ch.messages[-2].embed.author.name.startswith("#1 · "))
+        self.assertEqual(ch.messages[-2].embed.author.url, "https://discord.com/channels/1/0")
+        self.assertIsNotNone(ch.messages[-1].embed.timestamp)
 
     def test_nothing_changed_no_edit(self):
         b, ch = make_bot(), FakeChannel()
@@ -125,14 +128,15 @@ class PublishTests(unittest.TestCase):
         swapped = [items[1], items[0]] + items[2:]
         self.run_pub(b, ch, swapped)
         self.assertEqual(ch.sends, 6)
-        self.assertEqual(self.titles(ch)[1:3], ["post 1", "post 0"])
+        self.assertEqual(self.titles(ch)[-3:-1], ["post 0", "post 1"])
 
     def test_more_posts_adds_cards_at_bottom(self):
         b, ch = make_bot(), FakeChannel()
         self.run_pub(b, ch, posts(3))
         self.run_pub(b, ch, posts(5))
         self.assertEqual(len(ch.messages), 6)
-        self.assertEqual(self.titles(ch)[-1], "post 4")
+        self.assertEqual(self.titles(ch)[0], "post 4")
+        self.assertEqual(self.titles(ch)[-2], "post 0")
 
     def test_fewer_posts_deletes_extra_cards(self):
         b, ch = make_bot(), FakeChannel()
@@ -154,17 +158,12 @@ class PublishTests(unittest.TestCase):
         ch.messages.pop(2)  # someone deleted a card
         self.run_pub(b, ch, posts(5, votes_offset=1))
         self.assertEqual(len(ch.messages), 6)
-        self.assertEqual(self.titles(ch)[1:], [f"post {i}" for i in range(5)])
+        self.assertEqual(self.titles(ch)[:-1], [f"post {i}" for i in reversed(range(5))])
 
-    def test_video_link_goes_in_message_text(self):
+    def test_cards_have_no_message_text(self):
         b, ch = make_bot(), FakeChannel()
-        items = posts(2)
-        items[0].play_url = "https://tenor.com/view/x-123"
-        items[0].image = None
-        self.run_pub(b, ch, items)
-        self.assertEqual(ch.messages[1].content, "https://tenor.com/view/x-123")
-        self.assertIsNone(ch.messages[2].content)
-        self.assertIsNone(ch.messages[0].content)
+        self.run_pub(b, ch, posts(2))
+        self.assertTrue(all(m.content is None for m in ch.messages))
 
     def test_old_format_board_is_redrawn(self):
         b, ch = make_bot(), FakeChannel()
