@@ -28,7 +28,9 @@ class FakePartial:
         raise bot.discord.NotFound(types.SimpleNamespace(status=404, reason="x"), "gone")
 
     async def edit(self, content=None, embed=None):
-        self._find().embed = embed
+        m = self._find()
+        m.embed = embed
+        m.content = content
         self.ch.edits += 1
 
     async def delete(self):
@@ -44,9 +46,10 @@ class FakeChannel:
         self.next_id = 1
         self.sends = self.edits = self.deletes = 0
 
-    async def send(self, embed=None, silent=False):
+    async def send(self, content=None, embed=None, silent=False):
         assert silent, "bot messages must be silent"
         m = FakeMsg(self, self.next_id, embed)
+        m.content = content
         self.next_id += 1
         self.messages.append(m)
         self.sends += 1
@@ -152,6 +155,16 @@ class PublishTests(unittest.TestCase):
         self.run_pub(b, ch, posts(5, votes_offset=1))
         self.assertEqual(len(ch.messages), 6)
         self.assertEqual(self.titles(ch)[1:], [f"post {i}" for i in range(5)])
+
+    def test_video_link_goes_in_message_text(self):
+        b, ch = make_bot(), FakeChannel()
+        items = posts(2)
+        items[0].play_url = "https://tenor.com/view/x-123"
+        items[0].image = None
+        self.run_pub(b, ch, items)
+        self.assertEqual(ch.messages[1].content, "https://tenor.com/view/x-123")
+        self.assertIsNone(ch.messages[2].content)
+        self.assertIsNone(ch.messages[0].content)
 
     def test_old_format_board_is_redrawn(self):
         b, ch = make_bot(), FakeChannel()

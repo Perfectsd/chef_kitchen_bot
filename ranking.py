@@ -46,6 +46,7 @@ class Post:
     content: str = ""             # text of the post
     media_kind: str = ""          # "image", "video", "link" or ""
     comments: int = 0             # replies in the post
+    play_url: str = ""            # video / GIF / YouTube link Discord can play under the card
 
 
 def compute_gain(snapshots: list[tuple[float, int]], votes_now: int,
@@ -131,7 +132,7 @@ def build_card(key: str, rank: int, p: Post) -> dict:
     text = _preview(p.content)
     if text:
         parts.append(text)
-    if p.media_kind == "video":
+    if p.media_kind == "video" and not p.play_url:
         parts.append(VIDEO_NOTE)
     footer = f"โดย {_clean(p.author, 40)}"
     if p.tags:
@@ -145,6 +146,8 @@ def build_card(key: str, rank: int, p: Post) -> dict:
         "image": p.image,
         "color": CARD_COLOR,
         "footer": footer,
+        # A playable link in the message text: Discord shows its own player under the card.
+        "content": p.play_url or "",
     }
 
 

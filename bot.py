@@ -12,6 +12,7 @@ import hashlib
 import json
 import logging
 import os
+import re
 import sqlite3
 import sys
 import time
@@ -72,23 +73,41 @@ def emoji_matches(emoji) -> bool:
                       str(getattr(emoji, "id", "")), _norm(str(emoji)))
 
 
-def find_media(msg: discord.Message) -> tuple[str | None, str]:
-    """Big picture for a post's card: first image, a frame of the first video,
-    or the preview picture of a link (YouTube, TikTok ...)."""
+PLAYABLE_SITES = ("tenor.com", "giphy.com", "youtube.com", "youtu.be", "tiktok.com",
+                  "twitter.com", "x.com", "streamable.com", "twitch.tv", "medal.tv")
+URL_RE = re.compile(r"https?://\S+")
+
+
+def find_media(msg: discord.Message) -> tuple[str | None, str, str]:
+    """What a post's card shows.
+
+    Returns (picture, kind, play_url):
+    - picture: big image on the card (image, GIF, or a link's preview)
+    - kind: "image", "video", "link" or ""
+    - play_url: link Discord can play under the card (video file, Tenor GIF,
+      YouTube ...). When there is one, the card skips the still picture.
+    """
     for a in msg.attachments:
         ctype = (a.content_type or "").lower()
         if ctype.startswith("image/"):
-            return a.url, "image"
+            return a.url, "image", ""
         if ctype.startswith("video/"):
-            # Discord's media proxy returns a still frame of a video with format=jpeg.
-            sep = "&" if "?" in a.proxy_url else "?"
-            return f"{a.proxy_url}{sep}format=jpeg", "video"
+            return None, "video", a.url
+    for e in msg.embeds:
+        if e.type in ("video", "gifv") and e.url:
+            return None, "video", e.url
     for e in msg.embeds:
         for part in (e.image, e.thumbnail):
             url = getattr(part, "url", None)
             if url:
-                return url, ("video" if e.type in ("video", "gifv") else "link")
-    return None, ""
+                return url, "link", ""
+    # Discord may not have made the link preview yet: look at the text itself.
+    for url in URL_RE.findall(msg.content or ""):
+        url = url.rstrip(").,>")
+        host = url.split("/")[2].lower() if url.count("/") >= 2 else ""
+        if any(host == site or host.endswith("." + site) for site in PLAYABLE_SITES):
+            return None, "video", url
+    return None, "", ""
 
 
 def page_to_embed(page: dict, stamp: bool = False) -> discord.Embed:
@@ -124,7 +143,8 @@ class Store:
             CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT);
         """)
         # Columns added later (older saved data won't have them yet).
-        for col, kind in (("content", "TEXT"), ("media_kind", "TEXT"), ("comments", "INTEGER")):
+        for col, kind in (("content", "TEXT"), ("media_kind", "TEXT"), ("comments", "INTEGER"),
+                          ("play_url", "TEXT")):
             try:
                 self.db.execute(f"ALTER TABLE posts ADD COLUMN {col} {kind}")
             except sqlite3.OperationalError:
@@ -142,15 +162,16 @@ class Store:
     def upsert_post(self, forum_id: int, p: Post, now: float) -> None:
         self.db.execute("""
             INSERT INTO posts (thread_id, forum_id, title, author, created_ts, votes, tags, url,
-                               image, deleted, content, media_kind, comments)
-            VALUES (?,?,?,?,?,?,?,?,?,0,?,?,?)
+                               image, deleted, content, media_kind, comments, play_url)
+            VALUES (?,?,?,?,?,?,?,?,?,0,?,?,?,?)
             ON CONFLICT(thread_id) DO UPDATE SET title=excluded.title, author=excluded.author,
                 votes=excluded.votes, tags=excluded.tags, url=excluded.url,
                 image=excluded.image, deleted=0, content=excluded.content,
-                media_kind=excluded.media_kind, comments=excluded.comments
+                media_kind=excluded.media_kind, comments=excluded.comments,
+                play_url=excluded.play_url
         """, (p.thread_id, forum_id, p.title, p.author, p.created_ts, p.votes,
               json.dumps(p.tags, ensure_ascii=False), p.url, p.image,
-              p.content, p.media_kind, p.comments))
+              p.content, p.media_kind, p.comments, p.play_url))
         self.db.execute("INSERT INTO snapshots VALUES (?,?,?)", (p.thread_id, now, p.votes))
 
     def mark_deleted(self, thread_id: int) -> None:
@@ -160,15 +181,16 @@ class Store:
     def load_posts(self, forum_id: int, now: float) -> list[Post]:
         rows = self.db.execute("""
             SELECT thread_id, title, author, created_ts, votes, tags, url, image,
-                   content, media_kind, comments
+                   content, media_kind, comments, play_url
             FROM posts WHERE forum_id=? AND deleted=0""", (forum_id,)).fetchall()
         posts = []
         for (tid, title, author, created, votes, tags, url, image,
-             content, media_kind, comments) in rows:
+             content, media_kind, comments, play_url) in rows:
             snaps = self.db.execute(
                 "SELECT ts, votes FROM snapshots WHERE thread_id=?", (tid,)).fetchall()
             p = Post(tid, title, author, created, votes, json.loads(tags or "[]"), url, image,
-                     content=content or "", media_kind=media_kind or "", comments=comments or 0)
+                     content=content or "", media_kind=media_kind or "", comments=comments or 0,
+                     play_url=play_url or "")
             p.gain = compute_gain(snaps, votes, created, now)
             posts.append(p)
         return posts
@@ -275,12 +297,12 @@ class RankBot(discord.Client):
             log.warning("อ่านโพสต์ %s ไม่ได้: %s", thread.id, e)
             return None
         votes = await self.count_votes(msg)
-        image, kind = find_media(msg)
+        image, kind, play = find_media(msg)
         return Post(
             thread_id=thread.id, title=thread.name, author=msg.author.display_name,
             created_ts=(thread.created_at or msg.created_at).timestamp(), votes=votes,
             tags=[t.name for t in thread.applied_tags], url=thread.jump_url, image=image,
-            content=msg.content or "", media_kind=kind,
+            content=msg.content or "", media_kind=kind, play_url=play,
             comments=max((thread.message_count or 0), 0))
 
     async def count_votes(self, msg: discord.Message) -> int:
@@ -367,10 +389,12 @@ class RankBot(discord.Client):
                 continue
             embed = page_to_embed(page, stamp=(i == 0))
             if i < len(old_ids):
-                await ch.get_partial_message(old_ids[i]).edit(content=None, embed=embed)
+                await ch.get_partial_message(old_ids[i]).edit(
+                    content=page.get("content") or None, embed=embed)
                 ids.append(old_ids[i])
             else:
-                ids.append((await ch.send(embed=embed, silent=True)).id)
+                ids.append((await ch.send(content=page.get("content") or None,
+                                          embed=embed, silent=True)).id)
         for extra in old_ids[len(pages):]:
             try:
                 await ch.get_partial_message(extra).delete()
