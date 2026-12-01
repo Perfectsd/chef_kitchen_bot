@@ -74,7 +74,9 @@ def emoji_matches(emoji) -> bool:
 
 
 PLAYABLE_SITES = ("tenor.com", "giphy.com", "youtube.com", "youtu.be", "tiktok.com",
-                  "twitter.com", "x.com", "streamable.com", "twitch.tv", "medal.tv")
+                  "twitter.com", "x.com", "streamable.com", "twitch.tv")
+# Not here on purpose: medal.tv links don't preview in Discord, so they'd only add
+# a bare link above the card.
 URL_RE = re.compile(r"https?://\S+")
 
 
