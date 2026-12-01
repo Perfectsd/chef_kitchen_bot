@@ -1,0 +1,19 @@
+{
+  "category_name": "reddit ปลอม",
+  "forum_channel": "posts",
+  "vote_emoji": "⬆️",
+  "board_size": 10,
+  "update_minutes": 10,
+  "archived_scan_minutes": 60,
+  "hall_of_fame_enabled": true,
+  "hall_of_fame_channel": "hall-of-fame",
+  "hall_of_fame_votes": 5,
+  "boards": {
+    "hot": "hot",
+    "day": "top-today",
+    "week": "top-week",
+    "month": "top-month",
+    "year": "top-year",
+    "all": "top-all-time"
+  }
+}

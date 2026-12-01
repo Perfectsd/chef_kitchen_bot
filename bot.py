@@ -1,0 +1,366 @@
+"""Chef's Kitchen fake-reddit bot.
+
+Reads votes (one reaction emoji) on every post in the forum, then keeps ONE
+message per ranking channel (hot, top-today, ... top-all-time) and edits it in
+place. Because it edits instead of re-posting, there are never duplicates.
+It also posts each post once to hall-of-fame when it reaches enough votes.
+"""
+from __future__ import annotations
+
+import asyncio
+import hashlib
+import json
+import logging
+import os
+import sqlite3
+import sys
+import time
+
+import discord
+from discord.ext import tasks
+
+from ranking import (BOARD_TITLES, Post, board_items, compute_gain,
+                     hall_of_fame_due, render_board)
+
+BASE = os.path.dirname(os.path.abspath(__file__))
+
+# Thai text in the console window (Windows defaults to cp1252).
+for _stream in (sys.stdout, sys.stderr):
+    try:
+        _stream.reconfigure(encoding="utf-8", errors="replace")
+    except (AttributeError, ValueError):
+        pass
+
+logging.basicConfig(
+    level=logging.INFO,
+    format="%(asctime)s %(levelname)s %(message)s",
+    handlers=[logging.StreamHandler(sys.stdout),
+              logging.FileHandler(os.path.join(BASE, "bot.log"), encoding="utf-8")],
+)
+log = logging.getLogger("chefbot")
+
+
+def load_env() -> None:
+    path = os.path.join(BASE, ".env")
+    if not os.path.exists(path):
+        return
+    with open(path, encoding="utf-8") as f:
+        for line in f:
+            line = line.strip()
+            if not line or line.startswith("#") or "=" not in line:
+                continue
+            key, value = line.split("=", 1)
+            os.environ.setdefault(key.strip(), value.strip().strip('"').strip("'"))
+
+
+with open(os.path.join(BASE, "config.json"), encoding="utf-8") as f:
+    CFG = json.load(f)
+
+SNAPSHOT_KEEP = 48 * 3600
+
+
+def _norm(s: str) -> str:
+    return s.replace("️", "").strip().lower()
+
+
+def emoji_matches(emoji) -> bool:
+    target = _norm(CFG["vote_emoji"])
+    if isinstance(emoji, str):
+        return _norm(emoji) == target
+    # Custom emoji: allow its name, its id, or the full <:name:id> text in config.
+    return target in (_norm(getattr(emoji, "name", "") or ""),
+                      str(getattr(emoji, "id", "")), _norm(str(emoji)))
+
+
+class Store:
+    def __init__(self, path: str):
+        self.db = sqlite3.connect(path)
+        self.db.executescript("""
+            CREATE TABLE IF NOT EXISTS posts (
+                thread_id INTEGER PRIMARY KEY, forum_id INTEGER, title TEXT,
+                author TEXT, created_ts REAL, votes INTEGER, tags TEXT,
+                url TEXT, image TEXT, deleted INTEGER DEFAULT 0);
+            CREATE TABLE IF NOT EXISTS snapshots (
+                thread_id INTEGER, ts REAL, votes INTEGER);
+            CREATE INDEX IF NOT EXISTS snap_idx ON snapshots(thread_id, ts);
+            CREATE TABLE IF NOT EXISTS boards (
+                channel_id INTEGER PRIMARY KEY, message_id INTEGER, hash TEXT);
+            CREATE TABLE IF NOT EXISTS hof (
+                thread_id INTEGER PRIMARY KEY, message_id INTEGER);
+            CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT);
+        """)
+        self.db.commit()
+
+    def get_meta(self, key: str, default: str = "") -> str:
+        row = self.db.execute("SELECT value FROM meta WHERE key=?", (key,)).fetchone()
+        return row[0] if row else default
+
+    def set_meta(self, key: str, value: str) -> None:
+        self.db.execute("INSERT OR REPLACE INTO meta VALUES (?,?)", (key, value))
+        self.db.commit()
+
+    def upsert_post(self, forum_id: int, p: Post, now: float) -> None:
+        self.db.execute("""
+            INSERT INTO posts (thread_id, forum_id, title, author, created_ts, votes, tags, url, image, deleted)
+            VALUES (?,?,?,?,?,?,?,?,?,0)
+            ON CONFLICT(thread_id) DO UPDATE SET title=excluded.title, author=excluded.author,
+                votes=excluded.votes, tags=excluded.tags, url=excluded.url,
+                image=excluded.image, deleted=0
+        """, (p.thread_id, forum_id, p.title, p.author, p.created_ts, p.votes,
+              json.dumps(p.tags, ensure_ascii=False), p.url, p.image))
+        self.db.execute("INSERT INTO snapshots VALUES (?,?,?)", (p.thread_id, now, p.votes))
+
+    def mark_deleted(self, thread_id: int) -> None:
+        self.db.execute("UPDATE posts SET deleted=1 WHERE thread_id=?", (thread_id,))
+        self.db.commit()
+
+    def load_posts(self, forum_id: int, now: float) -> list[Post]:
+        rows = self.db.execute("""
+            SELECT thread_id, title, author, created_ts, votes, tags, url, image
+            FROM posts WHERE forum_id=? AND deleted=0""", (forum_id,)).fetchall()
+        posts = []
+        for tid, title, author, created, votes, tags, url, image in rows:
+            snaps = self.db.execute(
+                "SELECT ts, votes FROM snapshots WHERE thread_id=?", (tid,)).fetchall()
+            p = Post(tid, title, author, created, votes, json.loads(tags or "[]"), url, image)
+            p.gain = compute_gain(snaps, votes, created, now)
+            posts.append(p)
+        return posts
+
+    def prune(self, now: float) -> None:
+        self.db.execute("DELETE FROM snapshots WHERE ts < ?", (now - SNAPSHOT_KEEP,))
+        self.db.commit()
+
+    def board(self, channel_id: int):
+        return self.db.execute(
+            "SELECT message_id, hash FROM boards WHERE channel_id=?", (channel_id,)).fetchone()
+
+    def save_board(self, channel_id: int, message_id: int, digest: str) -> None:
+        self.db.execute("INSERT OR REPLACE INTO boards VALUES (?,?,?)",
+                        (channel_id, message_id, digest))
+        self.db.commit()
+
+    def hof_ids(self) -> set[int]:
+        return {r[0] for r in self.db.execute("SELECT thread_id FROM hof")}
+
+    def add_hof(self, thread_id: int, message_id: int) -> None:
+        self.db.execute("INSERT OR IGNORE INTO hof VALUES (?,?)", (thread_id, message_id))
+        self.db.commit()
+
+
+class RankBot(discord.Client):
+    def __init__(self, once: bool = False) -> None:
+        super().__init__(intents=discord.Intents.default())
+        self.once = once
+        self.ran_once = False
+        self.store = Store(os.environ.get("STATE_PATH") or os.path.join(BASE, "state.db"))
+        self.warned: set[int] = set()
+
+    async def setup_hook(self) -> None:
+        if not self.once:
+            self.cycle.change_interval(minutes=CFG["update_minutes"])
+            self.cycle.start()
+
+    async def on_ready(self) -> None:
+        if self.once and self.ran_once:
+            return
+        perms = discord.Permissions(view_channel=True, send_messages=True, embed_links=True,
+                                    read_message_history=True)
+        url = discord.utils.oauth_url(self.user.id, permissions=perms, scopes=("bot",))
+        log.info("Logged in as %s%s", self.user, " (run-once mode)" if self.once else "")
+        log.info("ลิงก์เชิญบอทเข้าเซิร์ฟเวอร์ (Invite link): %s", url)
+        if not self.guilds:
+            log.warning("บอทยังไม่อยู่ในเซิร์ฟเวอร์ไหนเลย เปิดลิงก์ด้านบนเพื่อเชิญบอท")
+        if self.once:
+            self.ran_once = True
+            try:
+                await self.run_cycle()
+            finally:
+                await self.close()
+
+    async def on_raw_thread_delete(self, payload: discord.RawThreadDeleteEvent) -> None:
+        self.store.mark_deleted(payload.thread_id)
+
+    # ---------- finding the channels ----------
+    def find_setup(self, guild: discord.Guild):
+        want_cat = _norm(CFG["category_name"])
+        cat = next((c for c in guild.categories if _norm(c.name) == want_cat), None)
+        if cat is None:
+            return None
+        by_name = {_norm(ch.name): ch for ch in cat.channels}
+        forum = by_name.get(_norm(CFG["forum_channel"]))
+        if not isinstance(forum, discord.ForumChannel):
+            return None
+        boards = {}
+        for key, name in CFG["boards"].items():
+            ch = by_name.get(_norm(name))
+            if isinstance(ch, discord.TextChannel):
+                boards[key] = ch
+        hof = by_name.get(_norm(CFG.get("hall_of_fame_channel", "")))
+        if not isinstance(hof, discord.TextChannel) or not CFG.get("hall_of_fame_enabled", True):
+            hof = None
+        return forum, boards, hof
+
+    # ---------- reading votes ----------
+    async def read_post(self, thread: discord.Thread) -> Post | None:
+        try:
+            msg = thread.starter_message or await thread.fetch_message(thread.id)
+        except discord.NotFound:
+            self.store.mark_deleted(thread.id)
+            return None
+        except discord.HTTPException as e:
+            log.warning("อ่านโพสต์ %s ไม่ได้: %s", thread.id, e)
+            return None
+        votes = sum(r.count for r in msg.reactions if emoji_matches(r.emoji))
+        image = None
+        for a in msg.attachments:
+            if (a.content_type or "").startswith("image/"):
+                image = a.url
+                break
+        return Post(
+            thread_id=thread.id, title=thread.name, author=msg.author.display_name,
+            created_ts=(thread.created_at or msg.created_at).timestamp(), votes=votes,
+            tags=[t.name for t in thread.applied_tags], url=thread.jump_url, image=image)
+
+    async def scan_forum(self, forum: discord.ForumChannel, include_archived: bool, now: float) -> int:
+        threads = {t.id: t for t in forum.threads}
+        if include_archived:
+            try:
+                async for t in forum.archived_threads(limit=None):
+                    threads.setdefault(t.id, t)
+            except discord.HTTPException as e:
+                log.warning("อ่านโพสต์เก่าไม่ได้: %s", e)
+        count = 0
+        for t in threads.values():
+            p = await self.read_post(t)
+            if p is not None:
+                self.store.upsert_post(forum.id, p, now)
+                count += 1
+        self.store.db.commit()
+        return count
+
+    # ---------- writing boards ----------
+    def can_post(self, ch: discord.TextChannel) -> bool:
+        perms = ch.permissions_for(ch.guild.me)
+        ok = perms.send_messages and perms.embed_links and perms.read_message_history
+        if not ok and ch.id not in self.warned:
+            self.warned.add(ch.id)
+            log.warning("บอทไม่มีสิทธิ์พิมพ์ในห้อง #%s (ต้องเปิด Send Messages, Embed Links, "
+                        "Read Message History ให้บอท)", ch.name)
+        if ok:
+            self.warned.discard(ch.id)
+        return ok
+
+    async def publish(self, ch: discord.TextChannel, key: str, items: list[Post]) -> None:
+        if not self.can_post(ch):
+            return
+        desc = render_board(key, items)
+        title = BOARD_TITLES[key]
+        digest = hashlib.sha1((title + "\n" + desc).encode("utf-8")).hexdigest()
+        row = self.store.board(ch.id)
+        if row and row[1] == digest:
+            return  # nothing changed, no edit needed
+        embed = discord.Embed(title=title, description=desc, color=0xE8590C,
+                              timestamp=discord.utils.utcnow())
+        embed.set_footer(text=f"เช็กทุก {CFG['update_minutes']} นาที · "
+                              f"โหวตในห้อง {CFG['forum_channel']} · อัปเดตล่าสุด")
+        msg = None
+        if row:
+            try:
+                msg = await ch.fetch_message(row[0])
+            except (discord.NotFound, discord.Forbidden):
+                msg = None
+        if msg is None:
+            # Re-use our own old message if the database was lost; delete extras.
+            own = [m async for m in ch.history(limit=50) if m.author.id == self.user.id]
+            if own:
+                msg = own[0]
+                for extra in own[1:]:
+                    try:
+                        await extra.delete()
+                    except discord.HTTPException:
+                        pass
+        if msg is not None:
+            await msg.edit(content=None, embed=embed)
+        else:
+            msg = await ch.send(embed=embed)
+        self.store.save_board(ch.id, msg.id, digest)
+
+    async def rebuild_hof(self, ch: discord.TextChannel) -> None:
+        """Saved data was lost: read hall-of-fame itself so no post is sent twice."""
+        found = 0
+        async for m in ch.history(limit=None):
+            if m.author.id != self.user.id:
+                continue
+            for e in m.embeds:
+                try:
+                    thread_id = int((e.url or "").rstrip("/").split("/")[-1])
+                except ValueError:
+                    continue
+                self.store.add_hof(thread_id, m.id)
+                found += 1
+        self.store.set_meta(f"hof_rebuilt_{ch.id}", "1")
+        log.info("อ่าน hall-of-fame เดิมได้ %d โพสต์", found)
+
+    async def post_hall_of_fame(self, ch: discord.TextChannel, posts: list[Post]) -> None:
+        if not self.can_post(ch):
+            return
+        if not self.store.get_meta(f"hof_rebuilt_{ch.id}"):
+            await self.rebuild_hof(ch)
+        for p in hall_of_fame_due(posts, self.store.hof_ids(), CFG["hall_of_fame_votes"]):
+            desc = f"{p.votes} โหวต · โดย {discord.utils.escape_markdown(p.author)}"
+            if p.tags:
+                desc += " · " + ", ".join(p.tags)
+            embed = discord.Embed(title=p.title[:256], url=p.url, description=desc, color=0xF5B700)
+            if p.image:
+                embed.set_image(url=p.image)
+            m = await ch.send(embed=embed)
+            self.store.add_hof(p.thread_id, m.id)
+
+    # ---------- main loop ----------
+    @tasks.loop(minutes=5)
+    async def cycle(self) -> None:
+        await self.run_cycle()
+
+    async def run_cycle(self) -> None:
+        now = time.time()
+        last_archive_scan = float(self.store.get_meta("last_archive_scan", "0"))
+        include_archived = now - last_archive_scan >= CFG["archived_scan_minutes"] * 60
+        for guild in self.guilds:
+            setup = self.find_setup(guild)
+            if setup is None:
+                log.warning("หาไม่เจอ: หมวด '%s' หรือฟอรัม '%s' ในเซิร์ฟเวอร์ %s",
+                            CFG["category_name"], CFG["forum_channel"], guild.name)
+                continue
+            forum, boards, hof = setup
+            try:
+                n = await self.scan_forum(forum, include_archived, now)
+                posts = self.store.load_posts(forum.id, now)
+                for key, ch in boards.items():
+                    await self.publish(ch, key, board_items(key, posts, now, CFG["board_size"]))
+                if hof is not None:
+                    await self.post_hall_of_fame(hof, posts)
+                log.info("%s: อ่าน %d โพสต์ อัปเดต %d ห้อง", guild.name, n, len(boards))
+            except Exception:
+                log.exception("รอบนี้มีปัญหา จะลองใหม่รอบหน้า")
+        if include_archived:
+            self.store.set_meta("last_archive_scan", str(now))
+        self.store.prune(now)
+
+    @cycle.before_loop
+    async def before_cycle(self) -> None:
+        await self.wait_until_ready()
+
+
+def main() -> None:
+    load_env()
+    token = os.environ.get("DISCORD_TOKEN", "").strip()
+    if not token:
+        print("ยังไม่ได้ใส่ token: เปิดไฟล์ .env แล้ววาง token หลัง DISCORD_TOKEN=")
+        sys.exit(1)
+    # --once: log in, update everything one time, then exit (used by GitHub Actions).
+    RankBot(once="--once" in sys.argv).run(token, log_handler=None)
+
+
+if __name__ == "__main__":
+    main()
