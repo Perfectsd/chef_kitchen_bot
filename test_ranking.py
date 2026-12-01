@@ -119,9 +119,9 @@ class CardTests(unittest.TestCase):
         total = sum(len(c[k]) for k in ("title", "description", "footer", "author"))
         self.assertLess(total, 6000)
 
-    def test_top_three_colors(self):
+    def test_all_cards_same_color(self):
         cards = build_board("all", [post(i, 10 - i, H) for i in range(5)])[1:]
-        self.assertEqual(len({c["color"] for c in cards[:3]}), 3)
+        self.assertEqual(len({c["color"] for c in cards}), 1)
 
 
 class HallOfFameTests(unittest.TestCase):

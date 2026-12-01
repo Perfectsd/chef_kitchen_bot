@@ -118,8 +118,7 @@ def _preview(text: str, limit: int = 350) -> str:
     return text
 
 
-RANK_COLORS = {1: 0xF1C40F, 2: 0xBDC3C7, 3: 0xCD7F32}  # gold, silver, bronze
-CARD_COLOR = 0xE8590C
+CARD_COLOR = 0xE8590C  # every card the same color (no gold/silver/bronze)
 VIDEO_NOTE = "[วิดีโอ] กดชื่อโพสต์เพื่อดูคลิป"
 
 
@@ -144,7 +143,7 @@ def build_card(key: str, rank: int, p: Post) -> dict:
         "url": p.url,
         "description": "\n\n".join(parts),
         "image": p.image,
-        "color": RANK_COLORS.get(rank, CARD_COLOR),
+        "color": CARD_COLOR,
         "footer": footer,
     }
 
