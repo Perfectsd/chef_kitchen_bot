@@ -7,6 +7,15 @@ on:
   schedule:
     - cron: "*/30 * * * *"
   workflow_dispatch: {}
+  # A code update also (re)starts the bot, so nobody has to press "Run workflow".
+  push:
+    branches: [main]
+    paths:
+      - "bot.py"
+      - "ranking.py"
+      - "config.json"
+      - "requirements.txt"
+      - ".github/workflows/rank.yml"
 
 permissions:
   contents: write
