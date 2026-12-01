@@ -1,13 +1,16 @@
 name: Update rankings
 
+# GitHub's free timer ("schedule") often runs late or not at all, so each run
+# stays on for about 5.5 hours, updates the boards every 10 minutes itself,
+# then starts the next run. The timer below is only a backup.
 on:
   schedule:
-    # Every 10 minutes (GitHub may start a few minutes late when busy).
-    - cron: "*/10 * * * *"
+    - cron: "*/30 * * * *"
   workflow_dispatch: {}
 
 permissions:
   contents: write
+  actions: write
 
 concurrency:
   group: rankings
@@ -16,7 +19,7 @@ concurrency:
 jobs:
   rank:
     runs-on: ubuntu-latest
-    timeout-minutes: 8
+    timeout-minutes: 355
     steps:
       - uses: actions/checkout@v4
 
@@ -36,10 +39,16 @@ jobs:
           key: state-${{ github.run_id }}
           restore-keys: state-
 
-      - name: Update the boards
-        run: python bot.py --once
+      - name: Update the boards every 10 minutes (about 5.5 hours)
         env:
           DISCORD_TOKEN: ${{ secrets.DISCORD_TOKEN }}
+        run: |
+          end=$(( $(date +%s) + 330 * 60 ))
+          while :; do
+            python bot.py --once || echo "This round failed, trying again in 10 minutes."
+            [ "$(date +%s)" -ge "$end" ] && break
+            sleep 600
+          done
 
       - name: Save data
         if: always()
@@ -47,6 +56,12 @@ jobs:
         with:
           path: state.db
           key: state-${{ github.run_id }}-${{ github.run_attempt }}
+
+      - name: Start the next run
+        if: success() || failure()
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh workflow run rank.yml --ref "${{ github.ref_name }}"
 
       # GitHub turns off timers in repos with no commits for 60 days.
       - name: Keep the timer alive
