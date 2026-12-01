@@ -2,6 +2,7 @@
   "category_name": "reddit ปลอม",
   "forum_channel": "posts",
   "vote_emoji": "⬆️",
+  "count_all_reactions": true,
   "board_size": 100,
   "board_size_overrides": { "hot": 25 },
   "update_minutes": 10,

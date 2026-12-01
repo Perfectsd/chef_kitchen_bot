@@ -2,12 +2,12 @@ name: Update rankings
 
 # GitHub's free timer ("schedule") often runs late or not at all, so each run
 # stays on for about 5.5 hours, updates the boards every 10 minutes itself,
-# then starts the next run. The timer below is only a backup.
+# then starts the next run. The hourly timer is only a backup.
 on:
   schedule:
-    - cron: "*/30 * * * *"
+    - cron: "17 * * * *"
   workflow_dispatch: {}
-  # A code update also (re)starts the bot, so nobody has to press "Run workflow".
+  # A code update also restarts the bot, so nobody has to press "Run workflow".
   push:
     branches: [main]
     paths:
@@ -21,9 +21,10 @@ permissions:
   contents: write
   actions: write
 
+# A new run replaces the one that is running (so updates apply right away).
 concurrency:
   group: rankings
-  cancel-in-progress: false
+  cancel-in-progress: true
 
 jobs:
   rank:
@@ -54,6 +55,7 @@ jobs:
         run: |
           end=$(( $(date +%s) + 330 * 60 ))
           while :; do
+            git pull --ff-only -q || true   # pick up code/config changes
             python bot.py --once || echo "This round failed, trying again in 10 minutes."
             [ "$(date +%s)" -ge "$end" ] && break
             sleep 600
@@ -66,14 +68,9 @@ jobs:
           path: state.db
           key: state-${{ github.run_id }}-${{ github.run_attempt }}
 
-      - name: Start the next run
-        if: success() || failure()
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: gh workflow run rank.yml --ref "${{ github.ref_name }}"
-
       # GitHub turns off timers in repos with no commits for 60 days.
       - name: Keep the timer alive
+        if: success() || failure()
         run: |
           last=$(git log -1 --format=%ct)
           if [ $(( $(date +%s) - last )) -gt $(( 50 * 86400 )) ]; then
@@ -82,3 +79,9 @@ jobs:
             git commit --allow-empty -m "Keep scheduled workflow active"
             git push
           fi
+
+      - name: Start the next run
+        if: success() || failure()
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh workflow run rank.yml --ref "${{ github.ref_name }}"

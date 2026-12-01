@@ -215,7 +215,7 @@ class RankBot(discord.Client):
         except discord.HTTPException as e:
             log.warning("อ่านโพสต์ %s ไม่ได้: %s", thread.id, e)
             return None
-        votes = sum(r.count for r in msg.reactions if emoji_matches(r.emoji))
+        votes = await self.count_votes(msg)
         image = None
         for a in msg.attachments:
             if (a.content_type or "").startswith("image/"):
@@ -225,6 +225,26 @@ class RankBot(discord.Client):
             thread_id=thread.id, title=thread.name, author=msg.author.display_name,
             created_ts=(thread.created_at or msg.created_at).timestamp(), votes=votes,
             tags=[t.name for t in thread.applied_tags], url=thread.jump_url, image=image)
+
+    async def count_votes(self, msg: discord.Message) -> int:
+        """Votes on a post.
+
+        count_all_reactions = true: every person who reacted with ANY emoji is
+        one vote (reacting with 3 emojis still counts once). Bots don't count.
+        Otherwise only the vote_emoji counts.
+        """
+        if not CFG.get("count_all_reactions", False):
+            return sum(r.count for r in msg.reactions if emoji_matches(r.emoji))
+        voters: set[int] = set()
+        try:
+            for r in msg.reactions:
+                async for user in r.users(limit=None):
+                    if not user.bot:
+                        voters.add(user.id)
+        except discord.HTTPException as e:
+            log.warning("อ่านคนกดรีแอคโพสต์ %s ไม่ได้ (%s) ใช้จำนวนรวมแทน", msg.id, e)
+            return max((r.count for r in msg.reactions), default=0)
+        return len(voters)
 
     async def scan_forum(self, forum: discord.ForumChannel, include_archived: bool, now: float) -> int:
         threads = {t.id: t for t in forum.threads}
