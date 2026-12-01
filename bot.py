@@ -151,7 +151,10 @@ class Store:
 
 class RankBot(discord.Client):
     def __init__(self, once: bool = False) -> None:
-        super().__init__(intents=discord.Intents.default())
+        # Silent bot: always shows offline, never pings anyone.
+        super().__init__(intents=discord.Intents.default(),
+                         status=discord.Status.invisible,
+                         allowed_mentions=discord.AllowedMentions.none())
         self.once = once
         self.ran_once = False
         self.store = Store(os.environ.get("STATE_PATH") or os.path.join(BASE, "state.db"))
@@ -284,7 +287,7 @@ class RankBot(discord.Client):
                 await msgs[i].edit(content=None, embed=embed)
                 ids.append(msgs[i].id)
             else:
-                ids.append((await ch.send(embed=embed)).id)
+                ids.append((await ch.send(embed=embed, silent=True)).id)
         for extra in msgs[len(pages):]:
             try:
                 await extra.delete()
@@ -320,7 +323,7 @@ class RankBot(discord.Client):
             embed = discord.Embed(title=p.title[:256], url=p.url, description=desc, color=0xF5B700)
             if p.image:
                 embed.set_image(url=p.image)
-            m = await ch.send(embed=embed)
+            m = await ch.send(embed=embed, silent=True)
             self.store.add_hof(p.thread_id, m.id)
 
     # ---------- main loop ----------

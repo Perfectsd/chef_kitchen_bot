@@ -33,7 +33,8 @@ class FakeChannel:
         self.next_id = 1
         self.sends = self.edits = self.deletes = 0
 
-    async def send(self, embed=None):
+    async def send(self, embed=None, silent=False):
+        assert silent, "bot messages must be silent"
         m = FakeMsg(self, self.next_id)
         self.next_id += 1
         m.embed = embed
