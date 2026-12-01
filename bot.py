@@ -19,8 +19,8 @@ import time
 import discord
 from discord.ext import tasks
 
-from ranking import (BOARD_TITLES, Post, board_items, compute_gain,
-                     hall_of_fame_due, render_board)
+from ranking import (Post, board_items, compute_gain, hall_of_fame_due,
+                     render_pages)
 
 BASE = os.path.dirname(os.path.abspath(__file__))
 
@@ -83,8 +83,8 @@ class Store:
             CREATE TABLE IF NOT EXISTS snapshots (
                 thread_id INTEGER, ts REAL, votes INTEGER);
             CREATE INDEX IF NOT EXISTS snap_idx ON snapshots(thread_id, ts);
-            CREATE TABLE IF NOT EXISTS boards (
-                channel_id INTEGER PRIMARY KEY, message_id INTEGER, hash TEXT);
+            CREATE TABLE IF NOT EXISTS board_pages (
+                channel_id INTEGER PRIMARY KEY, message_ids TEXT, hash TEXT);
             CREATE TABLE IF NOT EXISTS hof (
                 thread_id INTEGER PRIMARY KEY, message_id INTEGER);
             CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT);
@@ -131,13 +131,14 @@ class Store:
         self.db.execute("DELETE FROM snapshots WHERE ts < ?", (now - SNAPSHOT_KEEP,))
         self.db.commit()
 
-    def board(self, channel_id: int):
-        return self.db.execute(
-            "SELECT message_id, hash FROM boards WHERE channel_id=?", (channel_id,)).fetchone()
+    def board(self, channel_id: int) -> tuple[list[int], str] | None:
+        row = self.db.execute(
+            "SELECT message_ids, hash FROM board_pages WHERE channel_id=?", (channel_id,)).fetchone()
+        return (json.loads(row[0]), row[1]) if row else None
 
-    def save_board(self, channel_id: int, message_id: int, digest: str) -> None:
-        self.db.execute("INSERT OR REPLACE INTO boards VALUES (?,?,?)",
-                        (channel_id, message_id, digest))
+    def save_board(self, channel_id: int, message_ids: list[int], digest: str) -> None:
+        self.db.execute("INSERT OR REPLACE INTO board_pages VALUES (?,?,?)",
+                        (channel_id, json.dumps(message_ids), digest))
         self.db.commit()
 
     def hof_ids(self) -> set[int]:
@@ -254,37 +255,42 @@ class RankBot(discord.Client):
     async def publish(self, ch: discord.TextChannel, key: str, items: list[Post]) -> None:
         if not self.can_post(ch):
             return
-        desc = render_board(key, items)
-        title = BOARD_TITLES[key]
-        digest = hashlib.sha1((title + "\n" + desc).encode("utf-8")).hexdigest()
+        pages = render_pages(key, items)
+        digest = hashlib.sha1(json.dumps(pages, ensure_ascii=False).encode("utf-8")).hexdigest()
         row = self.store.board(ch.id)
         if row and row[1] == digest:
             return  # nothing changed, no edit needed
-        embed = discord.Embed(title=title, description=desc, color=0xE8590C,
-                              timestamp=discord.utils.utcnow())
-        embed.set_footer(text=f"เช็กทุก {CFG['update_minutes']} นาที · "
-                              f"โหวตในห้อง {CFG['forum_channel']} · อัปเดตล่าสุด")
-        msg = None
+
+        # Our messages in this channel, top to bottom (#1-25 first, then #26-50 ...).
+        msgs: list[discord.Message] = []
         if row:
             try:
-                msg = await ch.fetch_message(row[0])
+                msgs = [await ch.fetch_message(mid) for mid in row[0]]
             except (discord.NotFound, discord.Forbidden):
-                msg = None
-        if msg is None:
-            # Re-use our own old message if the database was lost; delete extras.
-            own = [m async for m in ch.history(limit=50) if m.author.id == self.user.id]
-            if own:
-                msg = own[0]
-                for extra in own[1:]:
-                    try:
-                        await extra.delete()
-                    except discord.HTTPException:
-                        pass
-        if msg is not None:
-            await msg.edit(content=None, embed=embed)
-        else:
-            msg = await ch.send(embed=embed)
-        self.store.save_board(ch.id, msg.id, digest)
+                msgs = []
+        if not msgs:
+            # Saved data lost or a message was deleted: re-use what is in the channel.
+            msgs = [m async for m in ch.history(limit=100, oldest_first=True)
+                    if m.author.id == self.user.id]
+
+        ids: list[int] = []
+        for i, (title, desc) in enumerate(pages):
+            embed = discord.Embed(title=title, description=desc, color=0xE8590C)
+            if i == len(pages) - 1:
+                embed.timestamp = discord.utils.utcnow()
+                embed.set_footer(text=f"เช็กทุก {CFG['update_minutes']} นาที · "
+                                      f"โหวตในห้อง {CFG['forum_channel']} · อัปเดตล่าสุด")
+            if i < len(msgs):
+                await msgs[i].edit(content=None, embed=embed)
+                ids.append(msgs[i].id)
+            else:
+                ids.append((await ch.send(embed=embed)).id)
+        for extra in msgs[len(pages):]:
+            try:
+                await extra.delete()
+            except discord.HTTPException:
+                pass
+        self.store.save_board(ch.id, ids, digest)
 
     async def rebuild_hof(self, ch: discord.TextChannel) -> None:
         """Saved data was lost: read hall-of-fame itself so no post is sent twice."""
@@ -337,7 +343,8 @@ class RankBot(discord.Client):
                 n = await self.scan_forum(forum, include_archived, now)
                 posts = self.store.load_posts(forum.id, now)
                 for key, ch in boards.items():
-                    await self.publish(ch, key, board_items(key, posts, now, CFG["board_size"]))
+                    size = CFG.get("board_size_overrides", {}).get(key, CFG["board_size"])
+                    await self.publish(ch, key, board_items(key, posts, now, size))
                 if hof is not None:
                     await self.post_hall_of_fame(hof, posts)
                 log.info("%s: อ่าน %d โพสต์ อัปเดต %d ห้อง", guild.name, n, len(boards))

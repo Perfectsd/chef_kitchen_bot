@@ -103,10 +103,12 @@ def _clean(text: str, limit: int = 80) -> str:
     return text or "(ไม่มีชื่อ)"
 
 
-def render_board(key: str, items: list[Post]) -> str:
-    """Embed description for one board. Same input -> same text (used to skip edits)."""
-    if not items:
-        return EMPTY_TEXT
+# Discord allows 4096 characters in an embed description; keep a safety margin.
+PAGE_CHAR_LIMIT = 3900
+
+
+def render_lines(key: str, items: list[Post]) -> list[str]:
+    """One text block per post, already numbered (#1 = best)."""
     lines = []
     for i, p in enumerate(items, 1):
         meta = f"{p.votes} โหวต"
@@ -116,7 +118,42 @@ def render_board(key: str, items: list[Post]) -> str:
         if p.tags:
             meta += " · " + ", ".join(_clean(t, 20) for t in p.tags)
         lines.append(f"**{i}.** [{_clean(p.title)}]({p.url})\n{meta}")
-    return "\n\n".join(lines)
+    return lines
+
+
+PAGE_MAX_ITEMS = 25  # neat pages: 1–25, 26–50, ...
+
+
+def render_pages(key: str, items: list[Post], limit: int = PAGE_CHAR_LIMIT,
+                 max_items: int = PAGE_MAX_ITEMS) -> list[tuple[str, str]]:
+    """Split a board into (title, description) pages that each fit one embed.
+
+    Same input -> same output (used to skip edits when nothing changed).
+    """
+    base = BOARD_TITLES[key]
+    if not items:
+        return [(base, EMPTY_TEXT)]
+    chunks: list[tuple[int, int, list[str]]] = []  # (first rank, last rank, blocks)
+    cur: list[str] = []
+    cur_len = 0
+    start = 1
+    for rank, block in enumerate(render_lines(key, items), 1):
+        add = len(block) + (2 if cur else 0)
+        if cur and (cur_len + add > limit or len(cur) >= max_items):
+            chunks.append((start, rank - 1, cur))
+            cur, cur_len, start = [], 0, rank
+            add = len(block)
+        cur.append(block)
+        cur_len += add
+    chunks.append((start, len(items), cur))
+    if len(chunks) == 1:
+        return [(base, "\n\n".join(chunks[0][2]))]
+    return [(f"{base} · อันดับ {a}–{b}", "\n\n".join(blocks)) for a, b, blocks in chunks]
+
+
+def render_board(key: str, items: list[Post]) -> str:
+    """All pages joined (handy for tests and logs)."""
+    return "\n\n".join(desc for _, desc in render_pages(key, items))
 
 
 def hall_of_fame_due(posts: list[Post], already: set[int], threshold: int) -> list[Post]:

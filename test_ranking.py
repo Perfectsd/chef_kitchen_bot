@@ -1,7 +1,8 @@
+import re
 import unittest
 
 from ranking import (Post, board_items, compute_gain, hall_of_fame_due, hot_list,
-                     render_board, top_for_period)
+                     render_board, render_pages, top_for_period)
 
 H = 3600
 D = 86400
@@ -77,9 +78,28 @@ class RenderTests(unittest.TestCase):
     def test_empty_board(self):
         self.assertIn("posts", render_board("week", []))
 
-    def test_fits_embed_limit(self):
-        posts = [post(i, 100, H, title="x" * 300) for i in range(10)]
-        self.assertLess(len(render_board("all", posts)), 4096)
+    def test_short_board_is_one_page(self):
+        pages = render_pages("day", [post(i, 5, H) for i in range(25)])
+        self.assertEqual(len(pages), 1)
+        self.assertEqual(pages[0][0], "Top วันนี้ (24 ชม.)")
+
+    def test_top_100_splits_into_pages_that_fit(self):
+        url = "https://discord.com/channels/123456789012345678/123456789012345678"
+        posts = [post(i, 1000 - i, H, title="x" * 300) for i in range(100)]
+        for p in posts:
+            p.url = url
+            p.author = "y" * 40
+            p.tags = ["Discussion", "Deadlock", "Question"]
+        pages = render_pages("all", posts)
+        self.assertGreater(len(pages), 1)
+        for title, desc in pages:
+            self.assertLessEqual(len(desc), 4096)
+            self.assertLessEqual(len(title), 256)
+        # Every rank 1..100 shows exactly once, in order.
+        ranks = re.findall(r"\*\*(\d+)\.\*\*", "\n".join(d for _, d in pages))
+        self.assertEqual([int(r) for r in ranks], list(range(1, 101)))
+        self.assertTrue(pages[0][0].endswith("อันดับ 1–" + re.findall(r"\d+", pages[0][0])[-1]))
+        self.assertTrue(pages[-1][0].endswith("–100"))
 
 
 class HallOfFameTests(unittest.TestCase):
