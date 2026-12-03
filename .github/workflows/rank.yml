@@ -49,16 +49,19 @@ jobs:
           key: state-${{ github.run_id }}
           restore-keys: state-
 
-      - name: Update the boards every 10 minutes (about 5.5 hours)
+      # Stays connected so the honeypot (trap channel) reacts instantly;
+      # boards update every 10 minutes. If it crashes it restarts until time is up.
+      - name: Run the bot (about 5.5 hours)
         env:
           DISCORD_TOKEN: ${{ secrets.DISCORD_TOKEN }}
         run: |
           end=$(( $(date +%s) + 330 * 60 ))
           while :; do
-            git pull --ff-only -q || true   # pick up code/config changes
-            python bot.py --once || echo "This round failed, trying again in 10 minutes."
+            left=$(( (end - $(date +%s)) / 60 ))
+            [ "$left" -le 1 ] && break
+            python bot.py --minutes "$left" || echo "Bot stopped, restarting in 30 seconds."
             [ "$(date +%s)" -ge "$end" ] && break
-            sleep 600
+            sleep 30
           done
 
       - name: Save data

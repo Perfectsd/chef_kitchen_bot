@@ -20,6 +20,7 @@ import time
 import discord
 from discord.ext import tasks
 
+from honeypot import DELETE_SECONDS, DM_TEXT, is_exempt, log_text
 from ranking import (Post, board_items, build_board, compute_gain,
                      hall_of_fame_due)
 
@@ -234,7 +235,8 @@ class Store:
 
 
 class RankBot(discord.Client):
-    def __init__(self, once: bool = False, read_content: bool = True) -> None:
+    def __init__(self, once: bool = False, read_content: bool = True,
+                 run_minutes: float = 0) -> None:
         intents = discord.Intents.default()
         # Needed to see a post's text, pictures and videos (turn on "Message
         # Content Intent" in the Discord Developer Portal).
@@ -244,6 +246,7 @@ class RankBot(discord.Client):
                          status=discord.Status.invisible,
                          allowed_mentions=discord.AllowedMentions.none())
         self.once = once
+        self.run_minutes = run_minutes
         self.ran_once = False
         self.store = Store(os.environ.get("STATE_PATH") or os.path.join(BASE, "state.db"))
         self.warned: set[int] = set()
@@ -252,6 +255,13 @@ class RankBot(discord.Client):
         if not self.once:
             self.cycle.change_interval(minutes=CFG["update_minutes"])
             self.cycle.start()
+        if self.run_minutes:
+            self.loop.create_task(self._stop_after(self.run_minutes))
+
+    async def _stop_after(self, minutes: float) -> None:
+        await asyncio.sleep(minutes * 60)
+        log.info("ครบ %s นาที ปิดบอท (GitHub จะเปิดรอบใหม่ต่อ)", minutes)
+        await self.close()
 
     async def on_ready(self) -> None:
         if self.once and self.ran_once:
@@ -272,6 +282,62 @@ class RankBot(discord.Client):
 
     async def on_raw_thread_delete(self, payload: discord.RawThreadDeleteEvent) -> None:
         self.store.mark_deleted(payload.thread_id)
+
+    # ---------- honeypot (trap channel) ----------
+    def _channel(self, guild: discord.Guild, name: str):
+        want = _norm(name or "")
+        return next((c for c in guild.text_channels if _norm(c.name) == want), None) if want else None
+
+    async def on_message(self, msg: discord.Message) -> None:
+        trap = CFG.get("honeypot_channel")
+        if not trap or msg.guild is None or msg.author.bot:
+            return
+        if _norm(getattr(msg.channel, "name", "")) != _norm(trap):
+            return
+        member = msg.author if isinstance(msg.author, discord.Member) else None
+        if member is None:
+            return
+        perms = msg.channel.permissions_for(member)
+        if is_exempt(is_bot=member.bot, is_owner=member.id == msg.guild.owner_id,
+                     can_manage_messages=perms.manage_messages, is_admin=perms.administrator,
+                     role_names=[r.name for r in member.roles],
+                     safe_roles=CFG.get("honeypot_safe_roles", [])):
+            return
+        await self.spring_trap(msg, member)
+
+    async def spring_trap(self, msg: discord.Message, member: discord.Member) -> None:
+        guild = msg.guild
+        reason = "Honeypot: posted in the trap channel (likely a hacked account / spam bot)"
+        try:
+            await member.send(DM_TEXT.format(guild=guild.name))
+        except discord.HTTPException:
+            pass  # DMs closed: nothing to do
+        ok = True
+        action = "softban (เตะ + ลบข้อความ 24 ชม.)"
+        try:
+            await guild.ban(member, reason=reason, delete_message_seconds=DELETE_SECONDS)
+            if CFG.get("honeypot_action", "softban") == "softban":
+                await guild.unban(member, reason="Honeypot softban: unban so they can rejoin later")
+            else:
+                action = "ban (แบนถาวร + ลบข้อความ 24 ชม.)"
+        except discord.HTTPException as e:
+            ok = False
+            log.warning("Honeypot: จัดการ %s ไม่ได้: %s", member, e)
+            try:
+                await msg.delete()
+            except discord.HTTPException:
+                pass
+        age = None
+        if member.created_at:
+            age = (discord.utils.utcnow() - member.created_at).days
+        log.info("Honeypot: %s %s (%s)", action, member, "ok" if ok else "failed")
+        log_ch = self._channel(guild, CFG.get("mod_log_channel", ""))
+        if log_ch is not None:
+            try:
+                await log_ch.send(log_text(str(member), member.id, age, msg.content, action, ok),
+                                  silent=True)
+            except discord.HTTPException:
+                pass
 
     # ---------- finding the channels ----------
     def find_setup(self, guild: discord.Guild):
@@ -483,14 +549,19 @@ def main() -> None:
     if not token:
         print("ยังไม่ได้ใส่ token: เปิดไฟล์ .env แล้ววาง token หลัง DISCORD_TOKEN=")
         sys.exit(1)
-    # --once: log in, update everything one time, then exit (used by GitHub Actions).
+    # --once: log in, update everything one time, then exit.
+    # --minutes N: stay connected for N minutes (boards every update_minutes,
+    #   honeypot in real time), then exit. Used by GitHub Actions.
     once = "--once" in sys.argv
+    minutes = 0.0
+    if "--minutes" in sys.argv:
+        minutes = float(sys.argv[sys.argv.index("--minutes") + 1])
     try:
-        RankBot(once=once).run(token, log_handler=None)
+        RankBot(once=once, run_minutes=minutes).run(token, log_handler=None)
     except discord.PrivilegedIntentsRequired:
         log.warning("ยังไม่ได้เปิด Message Content Intent: การ์ดจะไม่มีรูป/ข้อความ "
                     "(เปิดได้ที่ Developer Portal > Bot > Message Content Intent)")
-        RankBot(once=once, read_content=False).run(token, log_handler=None)
+        RankBot(once=once, read_content=False, run_minutes=minutes).run(token, log_handler=None)
 
 
 if __name__ == "__main__":
