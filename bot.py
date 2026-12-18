@@ -341,14 +341,19 @@ class RankBot(discord.Client):
 
     # ---------- finding the channels ----------
     def find_setup(self, guild: discord.Guild):
-        want_cat = _norm(CFG["category_name"])
-        cat = next((c for c in guild.categories if _norm(c.name) == want_cat), None)
-        if cat is None:
+        # Start from the forum, not the category name, so the category can be
+        # renamed freely. category_name only decides if two forums share a name.
+        want_forum = _norm(CFG["forum_channel"])
+        want_cat = _norm(CFG.get("category_name", ""))
+        forums = [f for f in guild.forums
+                  if _norm(f.name) == want_forum and f.category is not None]
+        if not forums:
             return None
-        by_name = {_norm(ch.name): ch for ch in cat.channels}
-        forum = by_name.get(_norm(CFG["forum_channel"]))
-        if not isinstance(forum, discord.ForumChannel):
-            return None
+        board_names = {_norm(n) for n in CFG["boards"].values()}
+        forum = max(forums, key=lambda f: (
+            _norm(f.category.name) == want_cat,
+            sum(_norm(ch.name) in board_names for ch in f.category.channels)))
+        by_name = {_norm(ch.name): ch for ch in forum.category.channels}
         boards = {}
         for key, name in CFG["boards"].items():
             ch = by_name.get(_norm(name))
@@ -519,8 +524,8 @@ class RankBot(discord.Client):
         for guild in self.guilds:
             setup = self.find_setup(guild)
             if setup is None:
-                log.warning("หาไม่เจอ: หมวด '%s' หรือฟอรัม '%s' ในเซิร์ฟเวอร์ %s",
-                            CFG["category_name"], CFG["forum_channel"], guild.name)
+                log.warning("หาไม่เจอ: ฟอรัม '%s' (ต้องอยู่ในหมวด) ในเซิร์ฟเวอร์ %s",
+                            CFG["forum_channel"], guild.name)
                 continue
             forum, boards, hof = setup
             try:
