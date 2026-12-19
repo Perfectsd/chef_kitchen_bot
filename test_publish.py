@@ -69,6 +69,8 @@ def make_bot():
     b = object.__new__(bot.RankBot)
     b.store = bot.Store(":memory:")
     b.warned = set()
+    b.checked_boards = set()
+    b.names = {}
     b.can_post = lambda ch: True
     return b
 
@@ -173,6 +175,67 @@ class PublishTests(unittest.TestCase):
         self.run_pub(b, ch, posts(3))
         self.assertEqual(len(ch.messages), 4)
         self.assertNotEqual(ch.messages[0].embed.title, "old page")
+
+    def restarted(self, ids, hashes):
+        """A bot that just started with this (maybe outdated) saved list."""
+        b = make_bot()
+        b.store.save_board(777, ids, hashes)
+        return b
+
+    def test_crash_before_saving_makes_no_duplicates(self):
+        b, ch = make_bot(), FakeChannel()
+        self.run_pub(b, ch, posts(3))
+        saved = b.store.board(ch.id)
+        self.run_pub(b, ch, posts(5))  # posts 2 new cards, then the machine dies
+        self.run_pub(self.restarted(*saved), ch, posts(5))
+        self.assertEqual(self.titles(ch)[:-1], [f"post {i}" for i in reversed(range(5))])
+        self.assertEqual(len(ch.messages), 6)
+
+    def test_existing_duplicates_are_removed_even_if_nothing_changed(self):
+        b, ch = make_bot(), FakeChannel()
+        self.run_pub(b, ch, posts(3))
+        saved = b.store.board(ch.id)
+        asyncio.run(ch.send(embed=ch.messages[-2].embed, silent=True))
+        self.run_pub(self.restarted(*saved), ch, posts(3))
+        self.assertEqual([m.id for m in ch.messages], saved[0])
+        self.assertEqual(ch.edits, 0)
+
+    def test_other_peoples_messages_are_never_deleted(self):
+        b, ch = make_bot(), FakeChannel()
+        self.run_pub(b, ch, posts(3))
+        saved = b.store.board(ch.id)
+        asyncio.run(ch.send(embed=bot.discord.Embed(title="hello"), silent=True))
+        ch.messages[-1].author = types.SimpleNamespace(id=5)
+        self.run_pub(self.restarted(*saved), ch, posts(3))
+        self.assertIn("hello", self.titles(ch))
+
+    def test_stopping_halfway_is_cleaned_next_time(self):
+        b, ch = make_bot(), FakeChannel()
+        self.run_pub(b, ch, posts(3))
+        real = ch.send
+
+        async def broken(**kw):
+            if ch.sends >= 5:
+                raise RuntimeError("connection lost")
+            return await real(**kw)
+        ch.send = broken
+        with self.assertRaises(RuntimeError):
+            self.run_pub(b, ch, posts(6))
+        ch.send = real
+        self.run_pub(b, ch, posts(6))
+        self.assertEqual(self.titles(ch)[:-1], [f"post {i}" for i in reversed(range(6))])
+
+    def test_author_name_is_the_nickname_and_asked_once(self):
+        b, calls = make_bot(), []
+
+        async def fetch_member(uid):
+            calls.append(uid)
+            return types.SimpleNamespace(display_name="nickname")
+        guild = types.SimpleNamespace(fetch_member=fetch_member)
+        user = types.SimpleNamespace(id=1, display_name="global name")
+        for _ in range(2):
+            self.assertEqual(asyncio.run(b.author_name(guild, user)), "nickname")
+        self.assertEqual(calls, [1])
 
 
 if __name__ == "__main__":

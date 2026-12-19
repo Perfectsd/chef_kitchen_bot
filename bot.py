@@ -250,6 +250,8 @@ class RankBot(discord.Client):
         self.ran_once = False
         self.store = Store(os.environ.get("STATE_PATH") or os.path.join(BASE, "state.db"))
         self.warned: set[int] = set()
+        self.checked_boards: set[int] = set()  # boards checked for stray cards since start
+        self.names: dict[int, str] = {}  # author id -> server nickname
 
     async def setup_hook(self) -> None:
         if not self.once:
@@ -365,6 +367,25 @@ class RankBot(discord.Client):
         return forum, boards, hof
 
     # ---------- reading votes ----------
+    async def author_name(self, guild: discord.Guild, author) -> str:
+        """Server nickname, looked up once per start.
+
+        Discord only sometimes includes the nickname with a message. Without this
+        the name flips between two versions and cards are rewritten for nothing.
+        """
+        if author.id in self.names:
+            return self.names[author.id]
+        name = author.display_name
+        if not isinstance(author, discord.Member):
+            try:
+                name = (await guild.fetch_member(author.id)).display_name
+            except discord.NotFound:
+                pass  # left the server: keep the normal name
+            except discord.HTTPException:
+                return name  # try again next time
+        self.names[author.id] = name
+        return name
+
     async def read_post(self, thread: discord.Thread) -> Post | None:
         try:
             msg = thread.starter_message or await thread.fetch_message(thread.id)
@@ -377,7 +398,8 @@ class RankBot(discord.Client):
         votes = await self.count_votes(msg)
         image, kind, play = find_media(msg)
         return Post(
-            thread_id=thread.id, title=thread.name, author=msg.author.display_name,
+            thread_id=thread.id, title=thread.name,
+            author=await self.author_name(thread.guild, msg.author),
             created_ts=(thread.created_at or msg.created_at).timestamp(), votes=votes,
             tags=[t.name for t in thread.applied_tags], url=thread.jump_url, image=image,
             content=msg.content or "", media_kind=kind, play_url=play,
@@ -440,8 +462,13 @@ class RankBot(discord.Client):
         hashes = [hashlib.sha1(json.dumps(pg, ensure_ascii=False, sort_keys=True)
                                .encode("utf-8")).hexdigest() for pg in pages]
         old_ids, old_hashes = self.store.board(ch.id)
+        if ch.id not in self.checked_boards:
+            await self.remove_strays(ch, old_ids)
+            self.checked_boards.add(ch.id)
         if old_ids and old_hashes == hashes:
             return  # nothing changed
+        # If writing stops halfway, new cards may not be in the saved list: check again.
+        self.checked_boards.discard(ch.id)
         try:
             ids = await self._write_pages(ch, pages, hashes, old_ids, old_hashes)
         except discord.NotFound:
@@ -450,6 +477,26 @@ class RankBot(discord.Client):
                    if m.author.id == self.user.id]
             ids = await self._write_pages(ch, pages, hashes, own, [])
         self.store.save_board(ch.id, ids, hashes)
+        self.checked_boards.add(ch.id)
+
+    async def remove_strays(self, ch: discord.TextChannel, saved_ids: list[int]) -> None:
+        """Delete our own cards that are not in the saved list.
+
+        If GitHub's machine dies before the data is saved, the next run does not
+        know the newest cards and would post them a second time.
+        """
+        if not saved_ids:
+            return  # nothing saved: _write_pages re-uses every old message instead
+        keep = set(saved_ids)
+        strays = [m.id async for m in ch.history(limit=None)
+                  if m.author.id == self.user.id and m.id not in keep]
+        for mid in strays:
+            try:
+                await ch.get_partial_message(mid).delete()
+            except discord.NotFound:
+                pass
+        if strays:
+            log.info("ลบการ์ดซ้ำ %d ใบใน #%s", len(strays), ch.name)
 
     async def _write_pages(self, ch: discord.TextChannel, pages: list[dict], hashes: list[str],
                            old_ids: list[int], old_hashes: list[str]) -> list[int]:
